@@ -229,23 +229,44 @@ export function createDatabaseStore({ directory }) {
         const result={revision:state.revision+1,restoredSessionIds:ids};(state.restoreJobs??={})[restoreKey]={fingerprint:digest,result};return result;
       },state=>{const previous=state.restoreJobs?.[restoreKey];if(!previous)return undefined;if(previous.fingerprint!==digest)error('RESTORE_ID_CONFLICT','This restore ID already owns different state or sessions',409);return previous.result;});
     },
-    indexEntries(databaseIds) {
+    indexEntries({databaseId,version,databaseIds}={}) {
       return read(state=>{
-        if(databaseIds!==undefined&&(!Array.isArray(databaseIds)||databaseIds.some(id=>typeof id!=='string'||!id.trim())))error('INVALID_DATA','databaseIds must be an array of IDs');
-        const records=databaseIds===undefined?Object.values(state.databases):[...new Set(databaseIds)].map(id=>{const record=state.databases[hash(id)];if(!record)error('NOT_FOUND','Database not found',404);return record;});
-        return records.flatMap(record=>record.versions.at(-1).database.entries).filter(entry=>entry.mode!=='disabled');
+        const selected=databaseId!==undefined?[sourceVersion(state,databaseId,version)]
+          :databaseIds!==undefined?[...new Set(databaseIds)].map(id=>sourceVersion(state,id))
+          :Object.values(state.databases).map(record=>record.versions.at(-1));
+        return selected.flatMap(({database})=>database.entries.map(entry=>({
+          ...entry,vectorBinding:{databaseId:database.id,databaseVersion:database.version,entryId:entry.id,entryVersion:entry.version},
+        })));
       });
     },
-    cacheRead(identity,dimension,hashes=[]) {
-      return read(state=>{const provider=state.vectorIndex?.schemaVersion===1?state.vectorIndex.providers?.[fingerprint(identity)]:undefined,d=dimension??provider?.dimension,rows=provider?.dimensions?.[d]??{};return{dimension:d,activeDimension:provider?.dimension,vectors:Object.fromEntries(hashes.filter(key=>rows[key]).map(key=>[key,rows[key]])),...provider?.lastErrorCode?{lastErrorCode:provider.lastErrorCode}:{}};});
+    cacheRead(identity,dimension,hashes=[],bindingKeys=[]) {
+      return read(state=>{
+        const provider=state.vectorIndex?.schemaVersion===1?state.vectorIndex.providers?.[fingerprint(identity)]:undefined;
+        const d=dimension??provider?.dimension,rows=provider?.dimensions?.[d]??{},links=provider?.bindings?.[d]??{};
+        return {
+          dimension:d,activeDimension:provider?.dimension,
+          vectors:Object.fromEntries(hashes.filter(key=>Object.hasOwn(rows,key)).map(key=>[key,rows[key]])),
+          bindings:Object.fromEntries(bindingKeys.filter(key=>Object.hasOwn(links,key)).map(key=>[key,links[key]])),
+          ...provider?.lastErrorCode?{lastErrorCode:provider.lastErrorCode}:{},
+        };
+      });
     },
-    cacheWrite(identity,dimension,rows,errorCode) {
+    cacheWrite(identity,dimension,rows,errorCode,bindings=[],signal) {
       return serial(async()=>{
         const state=await readState();
+        signal?.throwIfAborted();
         if(state.vectorIndex?.schemaVersion!==1)state.vectorIndex={schemaVersion:1,providers:{}};
         const provider=state.vectorIndex.providers[fingerprint(identity)]??={identity,dimensions:{}};
         if(errorCode)provider.lastErrorCode=errorCode;
-        else{provider.dimension=dimension;delete provider.lastErrorCode;const values=provider.dimensions[dimension]??={};for(const row of rows)values[row.hash]=row.vector;}
+        else{
+          provider.dimension=dimension;delete provider.lastErrorCode;
+          const values=provider.dimensions[dimension]??={};
+          for(const row of rows)values[row.hash]=row.vector;
+          if(bindings.length){
+            const links=(provider.bindings??={})[dimension]??={};
+            for(const {key,value} of bindings)links[key]=value;
+          }
+        }
         await writeState(state);
       });
     },

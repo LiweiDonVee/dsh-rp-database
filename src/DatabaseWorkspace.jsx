@@ -1,4 +1,4 @@
-import React, {useCallback, useEffect, useRef, useState} from 'react'
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react'
 import {createRpDatabaseApi} from './api.js'
 import {SourceComposition} from './SourceComposition.jsx'
 import {DocumentPanel} from './DocumentPanel.jsx'
@@ -47,8 +47,12 @@ function SessionWorkspace({sessionId, visible, client}) {
   const [draft,setDraft] = useState(null)
   const draftRef = useRef(null)
   const [entryId,setEntryId] = useState(null)
+  const [entryFilter,setEntryFilter] = useState('')
+  const entryFilterInput = useRef(null)
+  const entryListScroll = useRef(null)
   const [busy,setBusy] = useState('')
   const [error,setError] = useState('')
+  const [saveError,setSaveError] = useState('')
   const [conflict,setConflict] = useState('')
   const [notice,setNotice] = useState('')
   const [transportError,setTransportError] = useState('')
@@ -72,10 +76,13 @@ function SessionWorkspace({sessionId, visible, client}) {
   const attempted = useRef(false)
   const valid = (scope, sequence) => scope?.active && lifecycle.current === scope && (sequence === undefined || selection.current === sequence)
 
-  const acceptDraft = useCallback((database,baseRevision,sourceId,report) => {
-    const next = {database:clone(database),baseRevision,sourceId,dirty:false}
-    draftRef.current=next;setDraft(next);setEntryId(database.entries[0]?.id ?? null)
-    setSource(null);setSourceBusy(false);setPending(null);setConflict('');setError('')
+  const acceptDraft = useCallback((database,baseRevision,sourceId,report,preserveEntry=false) => {
+    const sameDatabase=draftRef.current?.database.id===database.id
+    const next = {database:clone(database),savedDatabase:database,baseRevision,sourceId,dirty:false}
+    draftRef.current=next;setDraft(next)
+    setEntryId(current=>preserveEntry&&sameDatabase&&database.entries.some(entry=>entry.id===current)?current:database.entries[0]?.id ?? null)
+    if(!sameDatabase)setEntryFilter('')
+    setSource(null);setSourceBusy(false);setPending(null);setConflict('');setError('');setSaveError('')
     setDiagnostics(report?.diagnostics ?? [])
   },[])
 
@@ -154,22 +161,24 @@ function SessionWorkspace({sessionId, visible, client}) {
     const scope=lifecycle.current,sequence=selection.current
     if(!valid(scope) || busy)return
     setBusy(kind);setError('');setNotice('');setConflict('')
+    if(kind==='save')setSaveError('')
     try {await work(scope,sequence)}
     catch(failure){
       if(valid(scope,sequence) && failure.name!=='AbortError'){
-        setError(failure.message || '操作失败，草稿已保留。')
+        if(kind==='save')setSaveError(failure.message || '保存请求失败。')
+        else setError(failure.message || '操作失败，草稿已保留。')
         if(failure.status===409 || failure.code==='REVISION_CONFLICT')setConflict(kind)
       }
     } finally {if(valid(scope,sequence))setBusy('')}
   }
-  async function receiveVersion(scope,sequence,result) {
+  async function receiveVersion(scope,sequence,result,preserveEntry=false) {
     if(!valid(scope,sequence))return false
     if(!revision(result.revision) || !result.databaseId || !positive(result.version))throw new Error('未收到完整的已保存版本，请重新载入数据库核对。')
     scope.minimum=Math.max(scope.minimum,result.revision)
     const saved=await request(scope,signal=>client.database(result.databaseId,result.version,signal))
     if(!valid(scope,sequence))return false
     if(saved.database?.id!==result.databaseId || saved.database.version!==result.version || !Array.isArray(saved.database.entries))throw new Error('版本已写入，但读取失败；请重新载入数据库核对。')
-    acceptDraft(saved.database,result.revision,result.sourceId ?? (draftRef.current?.database.id===result.databaseId?draftRef.current.sourceId:undefined),saved.importReport)
+    acceptDraft(saved.database,result.revision,result.sourceId ?? (draftRef.current?.database.id===result.databaseId?draftRef.current.sourceId:undefined),saved.importReport,preserveEntry)
     return true
   }
   function save() {
@@ -177,8 +186,7 @@ function SessionWorkspace({sessionId, visible, client}) {
     if(!captured?.dirty)return
     void perform('save',async(scope,sequence)=>{
       const result=await request(scope,signal=>client.save(captured.database,captured.baseRevision,signal))
-      if(!await receiveVersion(scope,sequence,result))return
-      setNotice(`已保存 v${result.version}。应用后才会更新当前故事。`)
+      if(!await receiveVersion(scope,sequence,result,true))return
       await refresh(scope)
     })
   }
@@ -272,7 +280,17 @@ function SessionWorkspace({sessionId, visible, client}) {
   }
 
   const db=draft?.database
-  const selected=db?.entries.find(item=>item.id===entryId)
+  const entries=db?.entries
+  const selected=entries?.find(item=>item.id===entryId)
+  const entryFilterTerm=entryFilter.trim().toLowerCase()
+  const filteredEntries=useMemo(()=>{
+    if(!entryFilterTerm || !entries)return entries ?? []
+    return entries.filter(item=>[item.title,item.id,...item.keywords,...item.tags,item.content]
+      .some(value=>value.toLowerCase().includes(entryFilterTerm)))
+  },[entries,entryFilterTerm])
+  useEffect(()=>{
+    if(entryListScroll.current)entryListScroll.current.scrollTop=0
+  },[db?.id,entryFilterTerm])
   const binding=state?.binding
   const blocked=!!busy
   const retrieval=state?.retrieval
@@ -283,7 +301,7 @@ function SessionWorkspace({sessionId, visible, client}) {
   return <>
     <header className="rpdb-header"><div className="rpdb-heading"><DatabaseIcon size={23}/><div><h2>故事数据库</h2><p>管理可复用条目，为当前故事固定来源与版本。</p></div></div><button className="rpdb-icon-button" type="button" disabled={!state || busy==='refresh'} onClick={()=>void refresh(lifecycle.current)} title="刷新数据库列表" aria-label="刷新数据库列表">↻</button></header>
     {transportError&&<p className="rpdb-message rpdb-warning" role="status">{transportError}</p>}
-    {error&&<div className="rpdb-message rpdb-error" role="alert"><p>{error}</p>{conflict&&<p>草稿与输入已保留。{conflict==='save'?'重新载入数据库会放弃本地编辑，请先复制需要保留的内容。':'请先刷新并核对最新内容，再重试。'}</p>}{['import','create'].includes(conflict)&&<button type="button" onClick={()=>void updateFormRevision()}>更新表单修订并保留输入</button>}</div>}
+    {error&&<div className="rpdb-message rpdb-error" role="alert"><p>{error}</p>{conflict&&<p>草稿与输入已保留。请先刷新并核对最新内容，再重试。</p>}{['import','create'].includes(conflict)&&<button type="button" onClick={()=>void updateFormRevision()}>更新表单修订并保留输入</button>}</div>}
     {notice&&<p className="rpdb-message" role="status">{notice}</p>}
     {!state&&<p className="rpdb-empty" role="status">正在读取数据库…</p>}
     {state&&<div className="rpdb-layout"><aside className="rpdb-library" aria-label="数据库列表">
@@ -294,16 +312,66 @@ function SessionWorkspace({sessionId, visible, client}) {
     </aside><main className="rpdb-main">
       <section className="rpdb-binding" aria-label="当前故事绑定"><span className="rpdb-eyebrow">当前故事</span>{binding?<><strong>已固定 {sources.length} 个来源</strong><p className="rpdb-help">{sources.map(source=>`${source.key} · ${state.databases.find(item=>item.id===source.databaseId)?.name ?? source.databaseId} v${source.version}`).join('；') || '当前故事仅使用故事内条目。'} Agent 覆盖仅影响当前故事。</p></>:<><strong>{sessionId?'尚未绑定数据库':'请先选择一个故事'}</strong><p className="rpdb-help">保存源版本后，可在这里将它应用到当前故事。</p></>}</section>
       {client.bindSources&&<SourceComposition sources={sources} revision={state.revision} databases={state.databases} sessionId={sessionId} bound={!!binding} visible={visible} blocked={blocked} selected={draft?.dirty?null:db} onSave={saveSources} onReload={()=>refresh(lifecycle.current)}/>}
-      {state.capabilities?.documents&&<DocumentPanel client={client} state={state} visible={visible} sessionId={sessionId} blocked={blocked||!!draft?.dirty} documentRef={documentRef} selectedDatabaseId={db?.id} selectedEntry={selected} onImported={()=>refresh(lifecycle.current)} onRefresh={()=>refresh(lifecycle.current)}/>}
+      {state.capabilities?.documents&&<DocumentPanel client={client} state={state} visible={visible} sessionId={sessionId} blocked={blocked||!!draft?.dirty} documentRef={documentRef} selectedDatabase={draft?.savedDatabase} selectedEntry={selected} onImported={()=>refresh(lifecycle.current)} onRefresh={()=>refresh(lifecycle.current)}/>}
       {binding&&<StoryView binding={binding}/>}
       {replaceBinding&&<div className="rpdb-message rpdb-warning" role="status"><p>替换为当前单一来源会重置当前故事覆盖与临时备注，并移除其他来源。已有 GM 事实与回执的故事必须另开故事。</p><div className="rpdb-actions">{!binding?.binding?.factEntryRefs?.length&&<button type="button" disabled={blocked} onClick={()=>bind(true)}>确认替换并重置故事覆盖</button>}<button type="button" onClick={()=>setReplaceBinding(false)}>保留现有来源</button></div></div>}
       {pending&&<div className="rpdb-message rpdb-warning" role="status"><p>当前数据库有未保存修改，切换会放弃这些修改。</p><div className="rpdb-actions"><button type="button" onClick={()=>void openDatabase(pending.id,pending.version)}>放弃修改并切换</button><button type="button" onClick={()=>setPending(null)}>继续编辑</button></div></div>}
       {!db?<div className="rpdb-empty rpdb-welcome"><DatabaseIcon size={34}/><h3>{busy==='load'?'正在读取版本…':'选择一个数据库开始'}</h3><p>把人物、地点与叙事线索整理为条目，独立设置 Agent 只读与选材方式。</p></div>:<>
-        <div className="rpdb-editor-heading"><div className="rpdb-section-title"><h3>源版本编辑</h3><span className="rpdb-badge">v{db.version}{draft.dirty?' · 未保存':''}</span></div><label className="rpdb-field"><span>数据库名称</span><input value={db.name} disabled={blocked} onChange={event=>edit(value=>({...value,name:event.target.value}))}/></label><p className="rpdb-help">源版本与故事固定版本分别管理。保存不会自动应用。</p></div>
-        <div className="rpdb-editor"><section className="rpdb-entries" aria-label="条目列表"><div className="rpdb-section-title"><h3>条目</h3><button type="button" className="rpdb-text-button" disabled={blocked} onClick={()=>{const id=globalThis.crypto.randomUUID();edit(value=>({...value,entries:[...value.entries,{id,title:'新条目',content:'',keywords:[],tags:[],notes:'',readOnly:false,mode:'auto',version:1}]}));setEntryId(id)}}>添加条目</button></div><div className="rpdb-entry-list">{db.entries.map(item=><button type="button" className={`rpdb-entry-item${entryId===item.id?' is-selected':''}`} key={item.id} aria-pressed={entryId===item.id} onClick={()=>setEntryId(item.id)}><strong>{item.title || '未命名条目'}</strong><small>{modes[item.mode]}{item.readOnly?' · Agent 只读':''}</small></button>)}{!db.entries.length&&<p className="rpdb-help">还没有条目</p>}</div></section>
+        <section className="rpdb-editor-heading" aria-label="源版本编辑">
+          <div className="rpdb-section-title">
+            <h3>源版本编辑</h3>
+            <span className="rpdb-badge" role="status" aria-label="源版本保存状态">
+              {busy==='save'?'保存中…':saveError?'保存未确认':draft.dirty?`v${db.version} · 未保存`:`已保存 v${db.version}`}
+            </span>
+          </div>
+          <label className="rpdb-field"><span>数据库名称</span><input value={db.name} disabled={blocked} onChange={event=>edit(value=>({...value,name:event.target.value}))}/></label>
+          <div className="rpdb-save-bar">
+            <div className="rpdb-actions">
+              <button type="button" className="rpdb-primary" disabled={blocked || !draft.dirty || !db.name.trim()} onClick={save}>{busy==='save'?'正在保存…':'保存新版本'}</button>
+              <button type="button" disabled={blocked} onClick={()=>void openDatabase(db.id,undefined)}>重新载入数据库</button>
+              <button type="button" disabled={blocked || draft.dirty || !sessionId} onClick={()=>bind()}>{busy==='bind'?'正在应用…':'应用到当前故事'}</button>
+            </div>
+            <p className="rpdb-help">应用会重置当前故事覆盖与临时备注。{draft.dirty?'先保存新版本，再应用。重新载入会放弃未保存修改。':`编辑 v${db.version} · 基于修订 ${draft.baseRevision}`}</p>
+            {saveError&&<div className="rpdb-message rpdb-error" role="alert">
+              <p>保存未确认，草稿已保留。</p>
+              <p>{saveError}</p>
+              {conflict==='save'&&<p>请先复制要保留的草稿，再重新载入数据库。</p>}
+            </div>}
+          </div>
+        </section>
+        <div className="rpdb-editor">
+          <section className="rpdb-entries" aria-label="条目列表">
+            <div className="rpdb-section-title">
+              <h3>条目</h3>
+              <button type="button" className="rpdb-text-button" disabled={blocked} onClick={()=>{
+                const id=globalThis.crypto.randomUUID()
+                edit(value=>({...value,entries:[...value.entries,{id,title:'新条目',content:'',keywords:[],tags:[],notes:'',readOnly:false,mode:'auto',version:1}]}))
+                setEntryId(id)
+              }}>添加条目</button>
+            </div>
+            <label className="rpdb-field rpdb-entry-filter">
+              <span>筛选当前库条目</span>
+              <input ref={entryFilterInput} type="search" value={entryFilter} placeholder="标题、ID、正文…" onChange={event=>setEntryFilter(event.target.value)}/>
+            </label>
+            <div className="rpdb-entry-filter-summary">
+              <p className="rpdb-help" role="status" aria-label="条目筛选状态">显示 {filteredEntries.length} / {db.entries.length} 条</p>
+              {entryFilter&&<button type="button" className="rpdb-text-button" aria-label="清除条目筛选" onClick={()=>{
+                setEntryFilter('')
+                entryFilterInput.current?.focus()
+              }}>清除</button>}
+            </div>
+            <div ref={entryListScroll} className="rpdb-entry-list" role="group" aria-label="条目滚动列表" tabIndex={filteredEntries.length?0:undefined}>
+              {filteredEntries.map(item=><button type="button" className={`rpdb-entry-item${entryId===item.id?' is-selected':''}`} key={item.id} aria-pressed={entryId===item.id} onClick={()=>setEntryId(item.id)}>
+                <strong>{item.title || '未命名条目'}</strong>
+                <small>{modes[item.mode]}{item.readOnly?' · Agent 只读':''}</small>
+              </button>)}
+              {!db.entries.length&&<p className="rpdb-help">还没有条目</p>}
+              {!!db.entries.length&&!filteredEntries.length&&<p className="rpdb-help">没有符合筛选条件的条目。</p>}
+            </div>
+            {selected&&!filteredEntries.includes(selected)&&<p className="rpdb-help">当前编辑的条目在筛选结果外。</p>}
+          </section>
           <section className="rpdb-entry-editor" aria-label="条目编辑">{selected?<><div className="rpdb-section-title"><h3>条目设置</h3><button type="button" className="rpdb-text-button rpdb-danger" disabled={blocked} onClick={()=>{edit(value=>({...value,entries:value.entries.filter(item=>item.id!==selected.id)}));setEntryId(db.entries.find(item=>item.id!==selected.id)?.id ?? null)}}>删除条目</button></div><label className="rpdb-field"><span>条目标题</span><input value={selected.title} disabled={blocked} onChange={event=>editEntry({title:event.target.value})}/></label><div className="rpdb-policy"><label className="rpdb-check"><input type="checkbox" checked={selected.readOnly} disabled={blocked} onChange={event=>editEntry({readOnly:event.target.checked})}/><span>Agent 只读</span></label><label className="rpdb-field"><span>选材方式</span><select value={selected.mode} disabled={blocked} onChange={event=>editEntry({mode:event.target.value})}>{Object.entries(modes).map(([value,name])=><option value={value} key={value}>{name}</option>)}</select></label></div><p className="rpdb-help">Agent 只读限制 Agent 修改；选材方式控制检索与入选。你始终可以编辑这两项。</p><label className="rpdb-field"><span>条目正文</span><textarea rows={10} spellCheck={false} value={selected.content} disabled={blocked} onChange={event=>editEntry({content:event.target.value})}/></label><div className="rpdb-pair"><label className="rpdb-field"><span>关键词</span><textarea rows={2} value={selected.keywords.join('\n')} disabled={blocked} onChange={event=>editEntry({keywords:event.target.value.split('\n')})}/></label><label className="rpdb-field"><span>标签</span><textarea rows={2} value={selected.tags.join('\n')} disabled={blocked} onChange={event=>editEntry({tags:event.target.value.split('\n')})}/></label></div><p className="rpdb-help">关键词与标签每行一个。</p><label className="rpdb-field"><span>叙事备注</span><textarea rows={3} value={selected.notes} disabled={blocked} onChange={event=>editEntry({notes:event.target.value})}/></label><small className="rpdb-id">条目 ID · {selected.id} · v{selected.version}</small></>:<div className="rpdb-empty">添加或选择条目，开始编辑内容。</div>}</section>
         </div>
-        <div className="rpdb-save-bar"><div className="rpdb-actions"><button type="button" className="rpdb-primary" disabled={blocked || !draft.dirty || !db.name.trim()} onClick={save}>{busy==='save'?'正在保存…':'保存新版本'}</button><button type="button" disabled={blocked} onClick={()=>void openDatabase(db.id,undefined)}>重新载入数据库</button><button type="button" disabled={blocked || draft.dirty || !sessionId} onClick={()=>bind()}>{busy==='bind'?'正在应用…':'应用到当前故事'}</button></div><p className="rpdb-help">应用会重置当前故事覆盖与临时备注。{draft.dirty?'先保存新版本，再应用。重新载入会放弃未保存修改。':`编辑 v${db.version} · 基于修订 ${draft.baseRevision}`}</p></div>
         {draft.sourceId&&<section className="rpdb-source"><div className="rpdb-section-title"><h3>导入原件</h3><button type="button" className="rpdb-text-button" disabled={sourceBusy || blocked} onClick={()=>void viewSource()}>{sourceBusy?'正在读取原件…':'查看只读原件'}</button></div><p className="rpdb-help">原始内容仅供核对与回溯。</p>{source&&<><label className="rpdb-field"><span>{source.rawText===undefined?'原始字节（Base64，只读）':'原始 JSON（只读）'}</span><textarea rows={10} spellCheck={false} value={source.rawText??source.dataBase64} readOnly/></label><small className="rpdb-hash">SHA-256 · {source.sha256}</small></>}</section>}
         {!!diagnostics.length&&<ul className="rpdb-diagnostics">{diagnostics.map((item,index)=><li key={index}>{item.message ?? String(item)}</li>)}</ul>}
       </>}

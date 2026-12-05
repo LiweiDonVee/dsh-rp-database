@@ -8,17 +8,17 @@
 
 ## 安装
 
-0.3.3 要求官方 DSH 0.2.2-rc.1 或后续受支持的 0.2.x，Node24。旧 0.1.1 在 rc.2 的历史验收仍保留；新版本不宣称已验过 rc.2。使用构建或正式 Release 的 `dsh-rp-database-0.3.3.tgz`，完全退出 DSH 后执行，再重启：
+0.3.4 要求官方 DSH 0.2.2-rc.1 或后续受支持的 0.2.x，Node24。旧 0.1.1 在 rc.2 的历史验收仍保留；新版本不宣称已验过 rc.2。使用构建或正式 Release 的 `dsh-rp-database-0.3.4.tgz`，完全退出 DSH 后执行，再重启：
 
 ```powershell
-dsh plugin --profile desktop add ./dsh-rp-database-0.3.3.tgz
+dsh plugin --profile desktop add ./dsh-rp-database-0.3.4.tgz
 ```
 
 Web 模式将 desktop 改为 web。安装 RP Studio 1.5.0 时从 **RP ▾ → 数据库** 打开；单独安装时点击会话顶部 **数据库**，也可从右侧新增页签进入 **故事数据库**。Windows 找不到 dsh 时可使用默认官方启动器：
 
 ```powershell
 $dshCli = Join-Path $env:LOCALAPPDATA 'Programs/DeepSeek Harness/resources/runtime/cli/bin/dsh.cmd'
-& $dshCli plugin --profile desktop add ./dsh-rp-database-0.3.3.tgz
+& $dshCli plugin --profile desktop add ./dsh-rp-database-0.3.4.tgz
 ```
 
 ## 使用
@@ -28,6 +28,8 @@ $dshCli = Join-Path $env:LOCALAPPDATA 'Programs/DeepSeek Harness/resources/runti
 3. 保存源版本，再在 **故事来源组合** 添加来源、指定槽位和固定版本；可调整顺序。同 ID 不覆盖彼此，顺序只影响迭代与展示。
 4. 保留相同槽位/数据库/版本可保留变化。移除或替换有变化的来源时，界面说明影响，并要求确认重置；GM 初始化后的事实与回执不能在这里丢弃，需另开故事。来源草稿和源条目草稿分别保留自己的 revision，冲突不会自动重放。
 5. Agent 用目录、读取、搜索和补丁工具维护当前故事。目录返回程序生成的 entryKey；按 key 读取、修改具体来源。新条目进入当前故事的 @session 槽位。界面显示来源、条目 ID 与资料原始页/段，可查看有效内容、变更与临时备注；编辑提取条目不会改写原始文件或提取文本。
+
+在 **源版本编辑 → 条目** 里，使用 **筛选当前库条目** 按标题、ID、关键词、标签或正文查找（英文字母忽略大小写）。筛选只读取当前库草稿，保留正在编辑的条目和未保存修改。点 **清除** 恢复全列表。下方 **当前故事搜索** 检索当前故事的有效内容。
 
 旧 **应用到当前故事** 是替换为单一来源的兼容操作；已有绑定时先确认重置影响。模型没有重新绑定、重置、人类策略或事实所有权参数。
 
@@ -64,7 +66,26 @@ $dshCli = Join-Path $env:LOCALAPPDATA 'Programs/DeepSeek Harness/resources/runti
 
 将示例 URL/model 改成自己实际服务，通过 DSH 插件配置应用。远程服务可增加 apiKey，密钥不进入模型选材结果或浏览器状态。两个接口分别为 `/embeddings` 与 `/rerank`，不是聊天补全接口。未配置或失败时明确标记降级，不伪装成已经完成语义检索；模型不会自行指定外发地址。
 
-已配置的 embedding 向量按有效内容哈希、提取/分块策略、明确提供方/模型和维度持久缓存；重复查询只生成查询向量，未变正文复用，内容变化只重算对应项。切换模型/维度不混用旧向量。缓存更新不改变世界 contentRevision，不会让正常选材提交产生虚假 revision 冲突；界面可看索引状态和重建。禁用及失效分支在提供方请求之前过滤。
+重排在关键词/向量融合完成后执行，只发送排名前 24 的相关候选；这个上限不随世界书大小或调用方的返回数量 `limit` 增长。没有候选时不发重排请求，不用整库补足；未配置 embedding 时只能重排关键词命中的条目。必开条目独立返回，不因必开而自动加入重排。提供方索引按这次候选清单映射，未重排的候选保留融合顺序；`limit` 大于 24 时可继续返回这些候选。重排失败或响应无效会显示 `reranking_failed`，保留之前的融合结果；embedding 同时失败时仍可用关键词结果。
+
+已配置的 embedding 向量按有效内容哈希、提取与分块策略、提供方、模型和维度持久缓存。固定的资料库版本和会话分支分别把条目版本和有效内容哈希绑定到共享向量。原缓存里的向量可在重建或检索时补上绑定。每次检索的条目向量全部命中缓存时，`/embeddings` 只接收该次查询文本。内容、模型或维度变化时按新键选取向量。禁用条目以及分支中已经失效的修改在新请求发出前过滤。向量和绑定为本机派生数据，缓存写入不推进 `contentRevision`，也不进入内容包或故事备份。
+
+资料库用 `indexState({databaseId, version})` 查询显示的固定库版本，会话用 `indexState({sessionId})` 查询当前分支有效条目。逐条状态为 `ready`、`pending`、`disabled` 或 `unconfigured`，会话条目带有原来的限定引用。只有保存的绑定与当前内容哈希和已知维度都匹配，且对应向量有效，才是 `ready`。查看索引不会调用提供方。无参数的旧入口仍统计最新库版本的向量缓存覆盖率。重建接受同样的范围，原 `rebuildIndex({databaseIds})` 仍支持按库列表重建最新版本。
+
+例如只启用硅基流动 embedding，可在已有 `rp-database` 插件行的 `config` 中配置以下内容，不添加 `reranking`。模型 ID 与密钥由用户从自己的服务账户填写；这里的占位值不能直接调用：
+
+```yaml
+- id: rp-database
+  config:
+    embedding:
+      baseURL: https://api.siliconflow.cn/v1
+      model: REPLACE_WITH_EMBEDDING_MODEL_ID
+      apiKey: REPLACE_WITH_YOUR_OWN_KEY
+```
+
+实际请求是 `POST /v1/embeddings`，正文为 `{model, input: [文本…]}`，认证为 `Authorization: Bearer <apiKey>`。此配置不复用聊天模型或其密钥，也不会请求 `/rerank`；结果中的 `reranking_unconfigured` 仅表示未启用重排。需要重排时可另外配置同一 `baseURL` 的 `reranking` 和对应重排模型，按 `{model, query, documents, top_n}` 调用 `/v1/rerank`。
+
+启用远程 embedding 后，首次查询会向该服务发送查询文本及当前有效、未缓存条目的标题、关键词、标签、正文和备注；重建索引也会发送所选资料中缺失的向量文本。24 条上限仅限制重排，不限制首次 embedding 建索引；缓存命中后仍会发送每次查询文本。先确认资料适合外发再配置，密钥只保存在用户自己的插件配置中。
 
 检索产生候选而不替 GM 决定。配合 [RP Context](https://github.com/LiweiDonVee/dsh-rp-context)，中间模型能重新搜索整个启用库、读原候选之外的条目、修改允许的会话资料并排序选材。配合 [RP 最后一步](https://github.com/LiweiDonVee/dsh-rp-last-step)，正式正文消费冻结快照。
 

@@ -1,45 +1,159 @@
 import {textHash} from './documents.mjs'
+import {fingerprint} from './facts.mjs'
 import {retrievalDocument,validateVectors} from './retrieval.mjs'
 
-const valid=(vector,dimension)=>Array.isArray(vector)&&vector.length===dimension&&vector.every(value=>typeof value==='number'&&Number.isFinite(value))
+const valid=(vector,dimension)=>Number.isSafeInteger(dimension)&&dimension>0&&Array.isArray(vector)&&vector.length===dimension&&vector.every(value=>typeof value==='number'&&Number.isFinite(value))
 const cacheHash=(text,provenance)=>textHash(JSON.stringify([textHash(text),provenance?.extractionVersion??'entry-text-v1',provenance?.chunkingVersion??'entry-single-v1']))
+const enabled=entry=>entry.mode!=='disabled'
+const rebuildGroupSize=64
+
+function target(entry,text=retrievalDocument(entry),binding=entry.vectorBinding){
+  const hash=cacheHash(text,entry.provenance)
+  if(!binding)return{entry,text,hash}
+  // The hash is part of the key. A late response can only bind its own content version.
+  const value={...binding,hash}
+  return{entry,text,hash,binding:{key:fingerprint(value),value}}
+}
+
+const linked=(binding,cached)=>cached.bindings[binding.key]?.hash===binding.value.hash
+
 export function createVectorIndex({store,embed,config,onChange=()=>{}}){
   const identity=config&&embed?{provider:new URL(config.baseURL).href.replace(/\/+$/,''),model:config.model,policy:'retrieval-fields-v2'}:null
-  async function failure(error,signal){
-    if(signal?.aborted||error?.name==='AbortError')throw error
-    await store.cacheWrite(identity,undefined,[],'EMBEDDING_FAILED');onChange();throw error
-  }
-  async function ensure(texts,signal,requiredDimension,provenance=[]){
+  const unconfigured=embed?'EMBEDDING_IDENTITY_REQUIRED':'EMBEDDING_UNCONFIGURED'
+
+  async function recordFailure(error,signal,onPersist=onChange){
     signal?.throwIfAborted()
-    const unique=new Map(texts.map((text,index)=>[cacheHash(text,provenance[index]),text])),hashes=[...unique.keys()],cached=await store.cacheRead(identity,requiredDimension,hashes)
+    if(error?.name==='AbortError')throw error
+    await store.cacheWrite(identity,undefined,[],'EMBEDDING_FAILED',[],signal)
+    onPersist()
+  }
+
+  async function readiness(targets,signal,scoped,dimension){
+    const keys=scoped?targets.map(row=>row.binding.key):[]
+    const cached=await store.cacheRead(identity,dimension,targets.map(row=>row.hash),keys)
+    signal?.throwIfAborted()
+    const ready=new Set(targets.filter(row=>valid(cached.vectors[row.hash],cached.dimension)&&(!scoped||linked(row.binding,cached))).map(row=>row.entry))
+    return{cached,ready}
+  }
+
+  async function ensure(targets,signal,requiredDimension,{onEmbed,onPersist=onChange}={}){
+    signal?.throwIfAborted()
+    const unique=new Map(targets.map(({hash,text})=>[hash,text])),hashes=[...unique.keys()]
+    const bindings=new Map(targets.filter(row=>row.binding).map(({binding})=>[binding.key,binding]))
+    const keys=[...bindings.keys()]
+    let cached=await store.cacheRead(identity,requiredDimension,hashes,keys)
     let dimension=requiredDimension??cached.dimension
     const added=[]
     const values=new Map(hashes.filter(hash=>valid(cached.vectors[hash],dimension)).map(hash=>[hash,cached.vectors[hash]]))
-    const missing=hashes.filter(hash=>!values.has(hash));let indexed=0
+    const embedNew=async missing=>{
+      signal?.throwIfAborted()
+      onEmbed?.()
+      return validateVectors(await embed(missing.map(hash=>unique.get(hash)),signal),missing.length)
+    }
+    const add=(hashes,vectors)=>hashes.forEach((hash,index)=>{
+      values.set(hash,vectors[index])
+      added.push({hash,vector:vectors[index]})
+    })
+    const missing=hashes.filter(hash=>!values.has(hash))
     if(missing.length){
-      const vectors=validateVectors(await embed(missing.map(hash=>unique.get(hash)),signal),missing.length),actual=vectors[0].length
+      const vectors=await embedNew(missing),actual=vectors[0].length
       if(requiredDimension!==undefined&&actual!==requiredDimension)throw Error('Embedding dimensions changed inside one request')
-      if(dimension!==actual){dimension=actual;values.clear()}
-      missing.forEach((hash,index)=>{values.set(hash,vectors[index]);added.push({hash,vector:vectors[index]})});indexed+=missing.length
+      if(dimension!==actual){
+        dimension=actual
+        cached=await store.cacheRead(identity,dimension,hashes,keys)
+        values.clear()
+        for(const hash of hashes)if(valid(cached.vectors[hash],dimension))values.set(hash,cached.vectors[hash])
+      }
+      add(missing,vectors)
       const other=hashes.filter(hash=>!values.has(hash))
-      if(other.length){const more=validateVectors(await embed(other.map(hash=>unique.get(hash)),signal),other.length);if(more[0].length!==dimension)throw Error('Inconsistent embedding dimensions');other.forEach((hash,index)=>{values.set(hash,more[index]);added.push({hash,vector:more[index]})});indexed+=other.length}
+      if(other.length){
+        const more=await embedNew(other)
+        if(more[0].length!==dimension)throw Error('Inconsistent embedding dimensions')
+        add(other,more)
+      }
     }
     signal?.throwIfAborted()
-    if(dimension!==undefined&&(added.length||cached.activeDimension!==dimension||cached.lastErrorCode)){await store.cacheWrite(identity,dimension,added);onChange()}
-    return{vectors:texts.map((text,index)=>values.get(cacheHash(text,provenance[index]))),indexedChunks:indexed,skippedChunks:texts.length-indexed}
+    const unlinked=[...bindings.values()].filter(binding=>dimension!==cached.dimension||!linked(binding,cached))
+    if(dimension!==undefined&&(added.length||unlinked.length||cached.activeDimension!==dimension||cached.lastErrorCode)){
+      await store.cacheWrite(identity,dimension,added,undefined,unlinked,signal)
+      onPersist()
+    }
+    return{vectors:targets.map(({hash})=>values.get(hash)),indexedChunks:added.length,dimension}
   }
+
   return{
-    embedEntries:identity?async({query,documents,entries,signal})=>{try{const vector=validateVectors(await embed([query],signal),1)[0],indexed=await ensure(documents,signal,vector.length,entries.map(entry=>entry.provenance));return[vector,...indexed.vectors]}catch(error){return failure(error,signal)}}:undefined,
-    async state(signal){
-      signal?.throwIfAborted();const entries=await store.indexEntries(),hashes=entries.map(entry=>cacheHash(retrievalDocument(entry),entry.provenance))
-      if(!identity)return{readyChunks:0,staleChunks:entries.length,lastErrorCode:embed?'EMBEDDING_IDENTITY_REQUIRED':'EMBEDDING_UNCONFIGURED'}
-      const cached=await store.cacheRead(identity,undefined,hashes),readyChunks=hashes.filter(hash=>valid(cached.vectors[hash],cached.dimension)).length
-      return{model:config.model,readyChunks,staleChunks:entries.length-readyChunks,...cached.lastErrorCode?{lastErrorCode:cached.lastErrorCode}:{}}
+    embedEntries:identity?async({query,documents,entries,bindings,signal})=>{
+      try{
+        const vector=validateVectors(await embed([query],signal),1)[0]
+        const targets=entries.map((entry,index)=>target(entry,documents[index],bindings?.[index]))
+        const indexed=await ensure(targets,signal,vector.length)
+        return[vector,...indexed.vectors]
+      }catch(error){await recordFailure(error,signal);throw error}
+    }:undefined,
+    async state({entries,databaseId,version,signal}={}){
+      signal?.throwIfAborted()
+      const scoped=entries!==undefined||databaseId!==undefined
+      const selected=entries??await store.indexEntries({databaseId,version}),active=selected.filter(enabled)
+      const{cached,ready}=identity?await readiness(active.map(entry=>target(entry)),signal,scoped):{ready:new Set()}
+      signal?.throwIfAborted()
+      const result={readyChunks:ready.size,staleChunks:active.length-ready.size}
+      if(identity)result.model=config.model
+      const lastErrorCode=identity?cached.lastErrorCode:unconfigured
+      if(lastErrorCode)result.lastErrorCode=lastErrorCode
+      if(scoped){
+        const awaiting=identity?'pending':'unconfigured'
+        result.entries=selected.map(entry=>({
+          entryId:entry.id,
+          status:!enabled(entry)?'disabled':ready.has(entry)?'ready':awaiting,
+          ...entry.ref?{ref:entry.ref}:{},
+        }))
+        if(cached?.dimension!==undefined)result.dimension=cached.dimension
+      }
+      return result
     },
-    async rebuild({databaseIds,signal}={}){
-      const entries=await store.indexEntries(databaseIds)
-      if(!identity)return{indexedChunks:0,skippedChunks:entries.length,diagnostics:[{code:embed?'EMBEDDING_IDENTITY_REQUIRED':'EMBEDDING_UNCONFIGURED',message:'需明确配置 embedding 提供方与模型后重建。'}]}
-      try{const result=await ensure(entries.map(retrievalDocument),signal,undefined,entries.map(entry=>entry.provenance));return{indexedChunks:result.indexedChunks,skippedChunks:result.skippedChunks,diagnostics:[]}}catch(error){try{await failure(error,signal)}catch(failure){if(signal?.aborted||failure?.name==='AbortError')throw failure}return{indexedChunks:0,skippedChunks:entries.length,diagnostics:[{code:'EMBEDDING_FAILED',message:'向量索引重建失败；可继续使用关键词检索。'}]}}
+    async rebuild({entries,databaseId,version,databaseIds,signal,onProgress}={}){
+      const active=(entries??await store.indexEntries({databaseId,version,databaseIds})).filter(enabled)
+      signal?.throwIfAborted()
+      const totalChunks=active.length
+      if(!identity||!totalChunks){
+        onProgress?.({phase:'checking',readyChunks:0,totalChunks})
+        return{indexedChunks:0,skippedChunks:totalChunks,diagnostics:identity?[]:[{code:unconfigured,message:'需明确配置 embedding 提供方与模型后重建。'}]}
+      }
+      const targets=active.map(entry=>target(entry))
+      let ready=new Set(),indexedChunks=0,changed=false
+      const progress=phase=>onProgress?.({phase,readyChunks:ready.size,totalChunks})
+      const onPersist=()=>{changed=true}
+      try{
+        const snapshot=await readiness(targets,signal,true)
+        ready=snapshot.ready
+        progress('checking')
+        if(ready.size===totalChunks&&!snapshot.cached.lastErrorCode)return{indexedChunks,skippedChunks:totalChunks,diagnostics:[]}
+        let dimension=snapshot.cached.dimension,requiredDimension,offset=0
+        while(offset<totalChunks){
+          const group=targets.slice(offset,offset+rebuildGroupSize)
+          const before=ready.size
+          const saved=await ensure(group,signal,requiredDimension,{onEmbed:()=>progress('embedding'),onPersist})
+          indexedChunks+=saved.indexedChunks
+          if(saved.indexedChunks||saved.dimension!==dimension)requiredDimension=saved.dimension
+          if(saved.dimension!==dimension){
+            // Earlier bindings may have been for the old dimension. Read the new partition and revisit that prefix.
+            dimension=saved.dimension
+            ready=(await readiness(targets,signal,true,dimension)).ready
+            offset=offset===0?group.length:0
+            progress('saved')
+          }else{
+            for(const row of group)ready.add(row.entry)
+            offset+=group.length
+            if(ready.size!==before)progress('saved')
+          }
+        }
+        return{indexedChunks,skippedChunks:totalChunks-indexedChunks,diagnostics:[]}
+      }catch(error){
+        try{await recordFailure(error,signal,onPersist)}catch(cause){if(signal?.aborted||cause?.name==='AbortError')throw cause}
+        return{indexedChunks,skippedChunks:Math.max(0,ready.size-indexedChunks),diagnostics:[{code:'EMBEDDING_FAILED',message:'本次重建中断。可以继续重建，已保存的向量会被复用。'}]}
+      }finally{
+        if(changed&&!onProgress)onChange()
+      }
     },
   }
 }

@@ -10,5 +10,8 @@ test('document/index owner routes accept only bytes/text DTOs and never proxy fi
   assert.equal(seen.length,1)
   assert.equal((await routes.request(request({action:'indexState'}))).status,200)
   assert.equal((await routes.request(request({action:'rebuildIndex',databaseIds:['db']}))).status,200)
-  assert.equal((await routes.request(request({action:'rebuildIndex',baseURL:'https://example.com'}))).status,400)
+  for(const action of ['indexState','rebuildIndex']){
+    for(const scope of [{databaseId:'db',version:2},{sessionId:'story'}])assert.equal((await routes.request(request({action,...scope}))).status,200)
+    for(const scope of [{databaseId:'db'},{version:2},{databaseId:'db',version:2,sessionId:'story'},{sessionId:'story',databaseIds:['db']},{baseURL:'https://example.com'}])assert.equal((await routes.request(request({action,...scope}))).status,400)
+  }
 })

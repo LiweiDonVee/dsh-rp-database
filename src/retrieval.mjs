@@ -1,6 +1,10 @@
 import { DatabaseError, validateDatabase } from './core.mjs';
 
 const abort = () => new DOMException('Retrieval aborted', 'AbortError');
+const providerError = () => new DatabaseError('RETRIEVAL_PROVIDER_ERROR', 'Retrieval provider request failed or returned an invalid response', 502);
+const rerankCandidateLimit = 24;
+const embeddingBatchSize = 32;
+const parallelEmbeddingBatches = 2;
 function checkAbort(signal) { if (signal?.aborted) throw abort(); }
 const normalize = text => text.normalize('NFKC').toLocaleLowerCase();
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'word' });
@@ -56,7 +60,7 @@ const cosine = (a, b) => a.reduce((sum, value, index) => sum + value * b[index],
 export function createRetriever({ embed, rerank, embedEntries } = {}) {
   if (embed !== undefined && typeof embed !== 'function' || rerank !== undefined && typeof rerank !== 'function' || embedEntries!==undefined&&typeof embedEntries!=='function') throw new DatabaseError('INVALID_RETRIEVAL_CONFIG', 'Retrieval providers must be functions');
   return {
-    async search({ entries, query, limit = 12, signal }) {
+    async search({ entries, query, limit = 12, signal, entryBindings }) {
       checkAbort(signal);
       if (typeof query !== 'string' || !Number.isSafeInteger(limit) || limit < 0) throw new DatabaseError('INVALID_SEARCH', 'Search requires a query string and nonnegative integer limit');
       const enabled = validateDatabase({ id: 'retrieval', name: 'Retrieval', version: 1, entries }).entries.filter(entry => entry.mode !== 'disabled');
@@ -69,15 +73,11 @@ export function createRetriever({ embed, rerank, embedEntries } = {}) {
       const lexicalRanks = enabled.map((entry, index) => ({ id: entry.id, index, ...lexical(entry, queryText, queryTokens) })).filter(item => item.score > 0).sort((a, b) => b.score - a.score || a.index - b.index);
       const scores = new Map(lexicalRanks.map(item => [item.id, item]));
       const documents = enabled.map(retrievalDocument);
-      // Rerank uses the original documents, so its I/O can overlap embedding.
-      // Observe rejection now even if embedding cancellation returns early.
-      const rerankResult = rerank && enabled.length ? Promise.resolve().then(() => {
-        checkAbort(signal);
-        return rerank({ query, documents, signal });
-      }).then(value => ({ value }), cause => ({ failed: true, cause })) : null;
       if ((embed||embedEntries) && enabled.length) {
         try {
-          const values=embedEntries?await embedEntries({query,documents,entries:enabled,signal}):await embed([query,...documents],signal)
+          const values = embedEntries
+            ? await embedEntries({ query, documents, entries: enabled, bindings: enabled.map(entry => entryBindings?.get(entry.id)), signal })
+            : await embed([query, ...documents], signal);
           const vectors = validateVectors(values, enabled.length + 1).map(unit);
           checkAbort(signal);
           const semantic = enabled.map((entry, index) => ({ id: entry.id, index, score: cosine(vectors[0], vectors[index + 1]) })).sort((a, b) => b.score - a.score || a.index - b.index);
@@ -95,15 +95,16 @@ export function createRetriever({ embed, rerank, embedEntries } = {}) {
         }
       }
       let ranked = [...scores.values()].sort((a, b) => b.score - a.score || a.index - b.index);
-      if (rerank && enabled.length) {
+      // Bound external reranking independently of corpus size and result limit.
+      // Required IDs remain separate; only relevance candidates enter this list.
+      const shortlist = ranked.slice(0, rerankCandidateLimit);
+      if (rerank && shortlist.length) {
         try {
-          const result = await rerankResult;
-          if (result.failed) throw result.cause;
-          const ranks = validateRanks(result.value, enabled.length);
+          checkAbort(signal);
+          const ranks = validateRanks(await rerank({ query, documents: shortlist.map(item => documents[item.index]), signal }), shortlist.length);
           checkAbort(signal);
           const reranked = ranks.map(rank => {
-            const entry = enabled[rank.index];
-            const previous = scores.get(entry.id) ?? { id: entry.id, index: rank.index, reasons: [], score: 0 };
+            const previous = shortlist[rank.index];
             return { ...previous, reasons: [...previous.reasons, 'rerank'], providerScore: rank.score };
           }).sort((a, b) => b.providerScore - a.providerScore || a.index - b.index);
           const ids = new Set(reranked.map(item => item.id));
@@ -143,14 +144,13 @@ export function createHttpRetrieval({ embedding, reranking, fetch: fetcher = glo
       return decode(payload);
     } catch (cause) {
       if (signal?.aborted || cause?.name === 'AbortError') throw abort();
-      throw new DatabaseError('RETRIEVAL_PROVIDER_ERROR', 'Retrieval provider request failed or returned an invalid response', 502);
+      throw providerError();
     }
   }
   if (embedding !== undefined) {
     const config = providerConfig(embedding, 'embeddings');
-    result.embed = async (texts, signal) => {
-      if (!Array.isArray(texts) || !texts.length || texts.some(text => typeof text !== 'string')) throw new DatabaseError('INVALID_SEARCH', 'Embedding input must be a nonempty array of strings');
-      return request(config, { model: config.model, input: texts }, signal, payload => {
+    const embedBatch = (texts, signal) =>
+      request(config, { model: config.model, input: texts }, signal, payload => {
         if (!Array.isArray(payload?.data) || payload.data.length !== texts.length) throw new Error('Invalid embedding data');
         const data = payload.data;
         let vectors;
@@ -160,6 +160,34 @@ export function createHttpRetrieval({ embedding, reranking, fetch: fetcher = glo
         } else vectors = data.map(item => item?.embedding);
         return validateVectors(vectors, texts.length);
       });
+    result.embed = async (texts, signal) => {
+      if (!Array.isArray(texts) || !texts.length || texts.some(text => typeof text !== 'string')) throw new DatabaseError('INVALID_SEARCH', 'Embedding input must be a nonempty array of strings');
+      if (texts.length <= embeddingBatchSize) return embedBatch(texts, signal);
+
+      const controller = new AbortController();
+      const batchSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+      const vectors = [];
+      const groupSize = embeddingBatchSize * parallelEmbeddingBatches;
+      try {
+        for (let offset = 0; offset < texts.length; offset += groupSize) {
+          const end = Math.min(offset + groupSize, texts.length);
+          const requests = [];
+          for (let start = offset; start < end; start += embeddingBatchSize) {
+            requests.push(embedBatch(texts.slice(start, start + embeddingBatchSize), batchSignal));
+          }
+          const batches = await Promise.all(requests);
+          const dimension = (vectors[0] ?? batches[0][0]).length;
+          for (const batch of batches) {
+            if (batch[0].length !== dimension) throw providerError();
+            vectors.push(...batch);
+          }
+        }
+        checkAbort(batchSignal);
+        return vectors;
+      } catch (error) {
+        controller.abort();
+        throw error;
+      }
     };
   }
   if (reranking !== undefined) {

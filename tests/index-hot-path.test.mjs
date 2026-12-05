@@ -12,7 +12,10 @@ async function fixture(t){
   t.after(()=>rm(directory,{recursive:true,force:true}))
   await raw.saveDatabase({id:'library',name:'Library',version:1,entries:[{id:'a',content:'alpha'},{id:'b',content:'beta'}]},{expectedRevision:0})
   const writes=[],calls=[],control={dimension:2,fail:false,onEmbed:()=>{}},count={changed:0}
-  const store={...raw,cacheWrite:async(identity,dimension,rows,errorCode)=>{writes.push(structuredClone({identity,dimension,rows,errorCode}));return raw.cacheWrite(identity,dimension,rows,errorCode)}}
+  const store={...raw,cacheWrite:async(identity,dimension,rows,errorCode,bindings,signal)=>{
+    writes.push(structuredClone({identity,dimension,rows,errorCode,bindings}))
+    return raw.cacheWrite(identity,dimension,rows,errorCode,bindings,signal)
+  }}
   const options={config:{baseURL:'https://synthetic.invalid/v1',model:'fixture'},embed:async texts=>{
     calls.push([...texts]);control.onEmbed()
     if(control.fail)throw Error('synthetic failure')
@@ -27,7 +30,7 @@ async function fixture(t){
 test('cold indexing writes its vectors once; 120 full cache hits do not write, notify or change the file',async t=>{
   const f=await fixture(t),revision=await f.raw.contentRevision()
   assert.deepEqual(await f.index.rebuild(),{indexedChunks:2,skippedChunks:0,diagnostics:[]})
-  assert.equal(f.writes.length,1);assert.equal(f.writes[0].rows.length,2);assert.equal(f.count.changed,1)
+  assert.equal(f.writes.length,1);assert.equal(f.writes[0].rows.length,2);assert.equal(f.writes[0].bindings.length,2);assert.equal(f.count.changed,1)
   const statePath=join(f.directory,'state.json'),before=await stat(statePath,{bigint:true})
   f.reset()
   for(let index=0;index<120;index++)assert.deepEqual(await f.index.rebuild(),{indexedChunks:0,skippedChunks:2,diagnostics:[]})

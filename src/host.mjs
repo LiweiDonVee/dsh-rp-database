@@ -1,13 +1,13 @@
 import {homedir} from 'node:os'
 import {join} from 'node:path'
 import {randomUUID} from 'node:crypto'
-import {DatabaseError,applyOperations,selectEntries} from './core.mjs'
+import {DatabaseError,applyOperations,selectEntries,validateIndexScope} from './core.mjs'
 import {createDatabaseStore} from './store.mjs'
 import {createRetriever,createHttpRetrieval} from './retrieval.mjs'
 import {projectSession,createOwnerReader} from './session.mjs'
 import {registerDatabaseTools} from './agent.mjs'
 import {createDatabaseRoutes} from './routes.mjs'
-import {applyScopedOperations,entryKey,entryRef,parseEntryKey,plannerOperations,selectScopedEntries} from './references.mjs'
+import {applyScopedOperations,entryKey,entryRef,legacySnapshot,parseEntryKey,plannerOperations,selectScopedEntries} from './references.mjs'
 import {activeFactSource,factCommit} from './facts.mjs'
 import {factCapture} from './fact-review.mjs'
 import {extractText} from './documents.mjs'
@@ -19,6 +19,7 @@ export const name='rp-database'
 export const inject=['connection','typertGateway','agents','tools','systemPrompt']
 const meta=entry=>Object.fromEntries(['id','title','keywords','tags','notes','readOnly','mode','version'].map(key=>[key,entry[key]]))
 const metaV2=entry=>({...meta(entry),ref:entry.ref,...entry.sourceVersion===undefined?{}:{sourceVersion:entry.sourceVersion},...entry.provenance?{provenance:entry.provenance}:{}})
+const sessionVectorBinding=(sessionId,entry)=>({sessionId,ref:entry.ref,sourceVersion:entry.sourceVersion??null,entryVersion:entry.version})
 function owner(input){if(Object.hasOwn(input,'agent'))throw new DatabaseError('OWNER_REQUIRED','Only the owner may bind or initialize a story',403)}
 function enabled(value){
   const entries=value.entries.filter(entry=>entry.mode!=='disabled'),allowed=new Set(entries.map(entry=>entryKey(entry.ref)))
@@ -80,10 +81,26 @@ export async function createDatabaseHost(ctx,options={}){
     const view=await boundView(input,signal,lineages)
     return{view,value:await store.sessionV2(view.sessionId,{activeAnchors:view.activeAnchors,view,...view.currentAnchor?{currentAnchor:view.currentAnchor}:{}})}
   }
+  async function sessionSearch(input,signal,qualified){
+    const{view,value}=await currentV2(input,signal)
+    const entries=qualified?value.entries.map(entry=>({...entry,id:entryKey(entry.ref)})):legacySnapshot(value).entries
+    const entryBindings=new Map(value.entries.map((entry,index)=>[entries[index].id,sessionVectorBinding(view.sessionId,entry)]))
+    return{revision:value.revision,...await retriever.search({entries,entryBindings,query:input.query,limit:input.limit??12,signal})}
+  }
   async function qualifiedSearch(input,signal){
-    const{value}=await currentV2(input,signal),indexed=value.entries.map(entry=>({...entry,id:entryKey(entry.ref)}))
-    const result=await retriever.search({entries:indexed,query:input.query,limit:input.limit??12,signal})
-    return{revision:value.revision,candidates:result.candidates.map(({id,...candidate})=>({...candidate,ref:parseEntryKey(id)})),required:result.required.map(parseEntryKey),degraded:result.degraded}
+    const result=await sessionSearch(input,signal,true)
+    return{revision:result.revision,candidates:result.candidates.map(({id,...candidate})=>({...candidate,ref:parseEntryKey(id)})),required:result.required.map(parseEntryKey),degraded:result.degraded}
+  }
+  async function indexRequest(method,input,signal){
+    owner(input);validateIndexScope(input)
+    const onProgress=method==='rebuild'?input.onProgress:undefined
+    if(input.sessionId!==undefined){
+      const{view,value}=await currentV2(input,signal)
+      const entries=value.entries.map(entry=>({...entry,vectorBinding:sessionVectorBinding(view.sessionId,entry)}))
+      return index[method]({entries,signal,onProgress})
+    }
+    const{databaseId,version,databaseIds}=input
+    return index[method]({databaseId,version,databaseIds,signal,onProgress})
   }
   async function genericCommit(input,signal){
     const{view}=await currentV2(input,signal)
@@ -104,8 +121,8 @@ export async function createDatabaseHost(ctx,options={}){
     importContent:input=>run(input.signal,async()=>{owner(input);const result=await store.importContent(input);await sync();changed();return result}),
     importDocument:input=>run(input.signal,async signal=>{owner(input);const extracted=await extractText({...input,signal}),result=await store.importDocument(input,extracted);await sync();changed();return result}),
     document:input=>run(input.signal,()=>{owner(input);return store.document(input)}),
-    indexState:(input={})=>run(input.signal,signal=>{owner(input);return index.state(signal)}),
-    rebuildIndex:(input={})=>run(input.signal,signal=>{owner(input);return index.rebuild({...input,signal})}),
+    indexState:(input={})=>run(input.signal,signal=>indexRequest('state',input,signal)),
+    rebuildIndex:(input={})=>run(input.signal,signal=>indexRequest('rebuild',input,signal)),
     exportState:input=>run(input.signal,async signal=>{
       owner(input);const ids=sessionIds(input.sessionIds),views=new Map()
       // Reject missing passive dependencies before export can materialize a cold child's inheritance.
@@ -216,7 +233,7 @@ export async function createDatabaseHost(ctx,options={}){
       const entries=[...new Set(input.entryIds)].map(id=>{const entry=value.entries.find(entry=>entry.id===id);if(!entry)throw new DatabaseError('ENTRY_NOT_FOUND','Entry is unavailable',404);if(entry.mode==='disabled')throw new DatabaseError('ENTRY_DISABLED','Entry is disabled',403);return entry})
       return{revision:value.revision,entries}
     }),
-    search:input=>run(input.signal,async signal=>{const {value}=await current(input,signal);return{revision:value.revision,...await retriever.search({entries:value.entries,query:input.query,limit:input.limit??12,signal})}}),
+    search:input=>run(input.signal,signal=>sessionSearch(input,signal,false)),
     patch:input=>run(input.signal,async signal=>{
       const {view}=await current(input,signal)
       if(!view.currentAnchor)throw new DatabaseError('ANCHOR_REQUIRED','Story edits require a current Agent turn',409)
