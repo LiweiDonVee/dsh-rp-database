@@ -87,3 +87,66 @@ it('can retry a pending index rebuild after hide abort without an old completion
   expect(await screen.findByText('已索引 2 项，复用 1 项。')).toBeInTheDocument();expect(screen.getByRole('button',{name:'重建启用库索引'})).toBeEnabled()
   expect(client.indexState).toHaveBeenCalledTimes(3)
 })
+
+it('shows streamed progress before the provider finishes and lets the owner cancel or continue in the same panel',async()=>{
+  const directory=await mkdtemp(join(tmpdir(),'rp-db-doc-ui-')),fixture=hostFixture(),entered=deferred()
+  let slow=true
+  const service=await createDatabaseHost(fixture.ctx,{
+    directory,embedding:{baseURL:'http://127.0.0.1:1/v1',model:'fixture'},
+    providers:{embed:async(texts,signal)=>{
+      if(slow&&texts.some(text=>text.includes('UI fixture paragraph 64'))){
+        entered.resolve()
+        await new Promise((_resolve,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}))
+      }
+      return texts.map(()=>[1,0])
+    }},
+  })
+  const routes=createDatabaseRoutes(service),actions=[]
+  disposers.push(async()=>{routes.close();await service.close();await rm(directory,{recursive:true,force:true})})
+  const initial=Array.from({length:65},(_,index)=>({id:`ui-${index}`,content:`UI fixture paragraph ${index}`}))
+  const {databaseId}=await service.import({rawText:JSON.stringify({entries:initial}),expectedRevision:0})
+  const {database}=await service.database({databaseId})
+  const client=createRpDatabaseApi(async(url,options)=>{
+    actions.push([JSON.parse(options.body).action,options.headers.accept])
+    return routes.request(new Request(url,options))
+  })
+  render(<DocumentPanel client={client} visible selectedDatabase={database} state={{revision:1,retrieval:{embedding:{configured:true}}}}/>)
+  await screen.findByText(/待处理 65/)
+  click('重建所选版本索引')
+  await entered.promise
+  expect(await screen.findByText(/已落盘 64 \/ 65 · 未完成 1/)).toBeVisible()
+  expect(screen.getByRole('progressbar',{name:'向量索引进度'})).toHaveAttribute('value','64')
+  click('取消重建')
+  expect(await screen.findByText(/已停止重建/)).toBeVisible()
+  await waitFor(()=>expect(screen.getByRole('button',{name:'继续重建索引'})).toBeEnabled())
+  slow=false;click('继续重建索引')
+  expect(await screen.findByText('已索引 1 项，复用 64 项。')).toBeVisible()
+  await screen.findByText(/可用 65 · 待处理 0/)
+  expect(actions).toEqual([
+    ['indexState',undefined],['rebuildIndex','application/x-ndjson'],
+    ['indexState',undefined],['rebuildIndex','application/x-ndjson'],['indexState',undefined],
+  ])
+})
+
+it('discards a late index response after moving between saved versions of the same database',async()=>{
+  const pending=[]
+  const client={indexState:vi.fn((input,signal)=>{
+    const hold=deferred()
+    pending.push({...hold,input,signal})
+    return hold.promise
+  }),rebuildIndex:vi.fn()}
+  const props={client,state:{revision:2,retrieval:{embedding:{configured:true}}},sessionId:'story',visible:true,blocked:false}
+  const library=version=>({id:'library',version,name:'Synthetic Library',entries:[{id:'same-entry',title:`Version ${version} entry`}]})
+  const view=render(<DocumentPanel {...props} selectedDatabase={library(1)}/>)
+  expect(pending[0].input).toEqual({databaseId:'library',version:1})
+  view.rerender(<DocumentPanel {...props} selectedDatabase={library(2)}/>)
+  expect(pending[0].signal.aborted).toBe(true)
+  expect(pending[1].input).toEqual({databaseId:'library',version:2})
+  await act(async()=>pending[1].resolve({model:'Current',readyChunks:0,staleChunks:1,entries:[{entryId:'same-entry',status:'pending'}]}))
+  await act(async()=>pending[0].resolve({model:'Old',readyChunks:1,staleChunks:0,entries:[{entryId:'same-entry',status:'ready'}]}))
+  expect(screen.getByText(/索引模型：Current · 可用 0 · 待处理 1/)).toBeInTheDocument()
+  expect(screen.queryByText(/索引模型：Old/)).not.toBeInTheDocument()
+  fireEvent.click(screen.getByText('查看条目向量状态'))
+  expect(await screen.findByText('Version 2 entry')).toBeVisible()
+  expect(client.rebuildIndex).not.toHaveBeenCalled()
+})

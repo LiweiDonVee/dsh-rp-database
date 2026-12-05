@@ -13,8 +13,10 @@ import {hostFixture} from '../fixtures/database-host.mjs'
 const disposers=[]
 beforeEach(()=>vi.stubGlobal('EventSource',class{addEventListener(){}close(){}}))
 afterEach(async()=>{cleanup();for(const dispose of disposers.splice(0))await dispose();vi.unstubAllGlobals()})
-async function fixture({emptyUnbound=false}={}){
-  const directory=await mkdtemp(join(tmpdir(),'rp-db-ui-sources-')),f=hostFixture(),service=await createDatabaseHost(f.ctx,{directory}),routes=createDatabaseRoutes(service),calls=[]
+async function fixture({emptyUnbound=false,embed}={}){
+  const directory=await mkdtemp(join(tmpdir(),'rp-db-ui-sources-')),f=hostFixture()
+  const embedding=embed?{embedding:{baseURL:'http://127.0.0.1:1/v1',model:'Synthetic vectors'},providers:{embed}}:{}
+  const service=await createDatabaseHost(f.ctx,{directory,...embedding}),routes=createDatabaseRoutes(service),calls=[]
   disposers.push(async()=>{routes.close();await service.close();await rm(directory,{recursive:true,force:true})})
   assertV2(service)
   let world,actor
@@ -75,4 +77,34 @@ it('keeps edited sources and their captured revision after a conflict until an e
   expect(within(region).getByLabelText('来源槽位 1')).toHaveValue('renamed-world')
   click('载入最新来源（放弃来源草稿）')
   await waitFor(()=>expect(within(region).getByLabelText('来源槽位 1')).toHaveValue('world'))
+})
+
+it('rebuilds only the selected saved version, then indexes the independently scoped story entries',async()=>{
+  const embed=vi.fn(async texts=>texts.map(()=>[1,0,0]))
+  const {calls,world}=await fixture({embed})
+  const index=within(screen.getByRole('region',{name:'向量索引状态'}))
+  click('World · v1 · 1 条')
+  await index.findByText(/可用 0 · 待处理 1/)
+  expect(calls.some(call=>call.action==='indexState'&&call.databaseId===world.databaseId&&call.version===1)).toBe(true)
+  expect(embed).not.toHaveBeenCalled()
+  const rebuildLibrary=index.getByRole('button',{name:'重建所选版本索引'})
+  await waitFor(()=>expect(rebuildLibrary).toBeEnabled())
+  fireEvent.click(rebuildLibrary)
+  await index.findByText(/3 维 · 可用 1 · 待处理 0/)
+  expect(calls.filter(call=>call.action==='rebuildIndex')).toEqual([{action:'rebuildIndex',databaseId:world.databaseId,version:1}])
+  expect(embed.mock.calls[0][0]).toEqual([expect.stringContaining('World original')])
+
+  fireEvent.change(index.getByLabelText('索引范围'),{target:{value:'story'}})
+  await index.findByText(/可用 0 · 待处理 2/)
+  fireEvent.click(index.getByText('查看条目向量状态'))
+  const row=async label=>within((await index.findByText(label)).closest('li'))
+  expect((await row('world / 0')).getByText('待处理')).toBeVisible()
+  expect((await row('actor / 0')).getByText('待处理')).toBeVisible()
+  expect(embed).toHaveBeenCalledTimes(1)
+  fireEvent.click(index.getByRole('button',{name:'重建当前故事索引'}))
+  await index.findByText(/3 维 · 可用 2 · 待处理 0/)
+  expect(calls.filter(call=>call.action==='rebuildIndex').at(-1)).toEqual({action:'rebuildIndex',sessionId:'story'})
+  expect(embed.mock.calls[1][0]).toEqual([expect.stringContaining('Actor original')])
+  expect((await row('world / 0')).getByText('可用')).toBeVisible()
+  expect((await row('actor / 0')).getByText('可用')).toBeVisible()
 })

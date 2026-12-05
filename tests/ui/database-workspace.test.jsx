@@ -17,8 +17,8 @@ class Events {
   close(){this.closed=true}
 }
 
-function fixture({empty=false}={}) {
-  const dbs=new Map(empty?[]:[['db-a',clone(database)],['db-b',clone(other)]])
+function fixture({empty=false,entries=database.entries}={}) {
+  const dbs=new Map(empty?[]:[['db-a',clone({...database,entries})],['db-b',clone(other)]])
   const versions=new Map([...dbs].map(([id,db])=>[`${id}:1`,clone(db)]))
   const state={revision:3,databases:[],binding:null,retrieval:{embedding:{configured:false,model:null},reranking:{configured:false,model:null}}}
   const calls=[];const overrides={}
@@ -121,10 +121,79 @@ describe('native database workspace',()=>{
   it('does not announce save success while the response is pending',async()=>{
     const f=fixture();await ready(f);const hold=deferred();f.overrides.save=()=>hold.promise
     fireEvent.change(screen.getByLabelText('条目标题'),{target:{value:'等待保存'}});click('保存新版本')
+    const editor=within(screen.getByRole('region',{name:'源版本编辑'}))
+    expect(editor.getByRole('status',{name:'源版本保存状态'})).toHaveTextContent('保存中')
     expect(screen.queryByText(/已保存 v/)).not.toBeInTheDocument()
     await act(async()=>hold.resolve({error:{code:'REVISION_CONFLICT',message:'保存未提交'}}))
     expect(screen.getByLabelText('条目标题')).toHaveValue('等待保存')
+    expect(editor.getByRole('alert')).toHaveTextContent('草稿已保留')
     expect(screen.queryByText(/已保存 v/)).not.toBeInTheDocument()
+  })
+  it('keeps editing the selected entry after the saved version has been read back',async()=>{
+    const last={...entry,id:'entry-last',title:'末尾条目'}
+    const f=fixture({entries:[entry,last]});await ready(f)
+    const readback=deferred()
+    f.overrides.database=()=>readback.promise
+    const row=within(screen.getByRole('group',{name:'条目滚动列表'})).getByRole('button',{name:/末尾条目/})
+    const editor=within(screen.getByRole('region',{name:'源版本编辑'}))
+    fireEvent.click(row)
+    fireEvent.change(screen.getByLabelText('条目正文'),{target:{value:'已修改末尾条目'}})
+    expect(editor.getByRole('status',{name:'源版本保存状态'})).toHaveTextContent('未保存')
+    fireEvent.click(editor.getByRole('button',{name:'保存新版本'}))
+    await waitFor(()=>expect(f.calls.at(-1).input).toEqual({action:'database',databaseId:'db-a',version:2}))
+    expect(editor.getByRole('status',{name:'源版本保存状态'})).toHaveTextContent('保存中')
+    await act(async()=>readback.resolve({revision:4,database:f.versions.get('db-a:2')}))
+    expect(await editor.findByText('已保存 v2')).toBeInTheDocument()
+    expect(row).toHaveAttribute('aria-pressed','true')
+    expect(screen.getByLabelText('条目正文')).toHaveValue('已修改末尾条目')
+  })
+  it('filters a large library draft locally and keeps editing the same entry through save and readback',async()=>{
+    const target={...entry,id:'archive-516',title:'北段钟塔',keywords:['遗失齿轮'],tags:['Unlisted-Places'],content:'旧港东侧的石阶'}
+    const entries=Array.from({length:537},(_,index)=>index===516?target:{...entry,id:`entry-${index}`,title:`条目 ${index+1}`})
+    const f=fixture({entries})
+    f.state.binding={revision:3,databaseId:'db-a',version:1,entries:[{...target,content:'故事专用覆盖'}],notes:[],changes:[]}
+    await ready(f)
+    const filter=screen.getByRole('searchbox',{name:'筛选当前库条目'})
+    const status=screen.getByRole('status',{name:'条目筛选状态'})
+    const list=within(screen.getByRole('group',{name:'条目滚动列表'}))
+    const setFilter=value=>fireEvent.change(filter,{target:{value}})
+    const requestsBeforeFilter=f.calls.length
+
+    expect(status).toHaveTextContent('显示 537 / 537 条')
+    setFilter('故事专用覆盖')
+    expect(status).toHaveTextContent('显示 0 / 537 条')
+    for(const match of ['  ARCHIVE-516  ','遗失齿轮','UNLISTED-PLACES','旧港东侧','北段钟塔']){
+      setFilter(match)
+      expect(status).toHaveTextContent('显示 1 / 537 条')
+      expect(list.getByRole('button',{name:/北段钟塔/})).toBeInTheDocument()
+    }
+    fireEvent.click(list.getByRole('button',{name:/北段钟塔/}))
+    fireEvent.change(screen.getByLabelText('条目标题'),{target:{value:'北段古钟'}})
+    expect(list.getByText('没有符合筛选条件的条目。')).toBeInTheDocument()
+    expect(screen.getByText('当前编辑的条目在筛选结果外。')).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('条目正文'),{target:{value:'改稿后的石阶'}})
+    click('清除条目筛选')
+    expect(filter).toHaveFocus()
+    expect(status).toHaveTextContent('显示 537 / 537 条')
+    expect(list.getByRole('button',{name:/北段古钟/})).toHaveAttribute('aria-pressed','true')
+    expect(screen.getByLabelText('条目正文')).toHaveValue('改稿后的石阶')
+    setFilter('改稿后的石阶')
+    expect(status).toHaveTextContent('显示 1 / 537 条')
+    expect(f.calls).toHaveLength(requestsBeforeFilter)
+    expect(screen.getByRole('status',{name:'源版本保存状态'})).toHaveTextContent('v1 · 未保存')
+
+    click('保存新版本')
+    await screen.findByText('已保存 v2')
+    expect(f.calls.filter(call=>call.input.action==='database').at(-1).input).toEqual({action:'database',databaseId:'db-a',version:2})
+    expect(f.versions.get('db-a:2').entries[516]).toEqual({...target,title:'北段古钟',content:'改稿后的石阶'})
+    expect(filter).toHaveValue('改稿后的石阶')
+    expect(list.getByRole('button',{name:/北段古钟/})).toHaveAttribute('aria-pressed','true')
+    expect(screen.getByLabelText('条目正文')).toHaveValue('改稿后的石阶')
+
+    click('山城故事 · v1 · 1 条')
+    await screen.findByDisplayValue('山城故事')
+    expect(filter).toHaveValue('')
+    expect(status).toHaveTextContent('显示 1 / 1 条')
   })
   it('aborts requests and closes events on hide, switch and unmount, ignoring late prior-story data',async()=>{
     const f=fixture();const first=deferred();f.overrides.state=input=>input.sessionId==='story-a'?first.promise:{...f.state,databases:[{id:'db-b',name:'山城故事',version:1,entryCount:1}]}

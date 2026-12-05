@@ -22,6 +22,20 @@ const strings = (value, field) => {
   return [...value];
 };
 
+export function validateIndexScope({ databaseId, version, sessionId, databaseIds }) {
+  if (databaseIds !== undefined) {
+    if (!Array.isArray(databaseIds) || databaseIds.some(id => typeof id !== 'string' || !id.trim())) fail('INVALID_DATA', 'databaseIds must be an array of IDs');
+    if (databaseId !== undefined || version !== undefined || sessionId !== undefined) fail('INVALID_INDEX_SCOPE', 'Choose one index scope');
+  }
+  if (sessionId !== undefined) {
+    string(sessionId, 'Session ID', true);
+    if (databaseId !== undefined || version !== undefined) fail('INVALID_INDEX_SCOPE', 'Choose one index scope');
+  }
+  if (databaseId !== undefined || version !== undefined) {
+    if (typeof databaseId !== 'string' || !databaseId.trim() || !Number.isSafeInteger(version) || version < 1) fail('INVALID_INDEX_SCOPE', 'A library index scope requires a database ID and version');
+  }
+}
+
 function normalizeEntry(value) {
   if (!record(value)) fail('INVALID_DATA', 'Entry must be an object');
   const { readOnly = false, mode = 'auto', version = 1 } = value;

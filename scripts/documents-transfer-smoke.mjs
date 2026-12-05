@@ -81,6 +81,7 @@ try{
   assert(JSON.stringify(embeddings().slice(mark).map(call=>call.input.length))==='[1,2,1]','Native repeated query reembedded unchanged chunks');assert((await api('contentRevision')).revision===before.revision,'Cache advanced content revision')
   assert(httpCalls.every(call=>!JSON.stringify(call).includes('DISABLED_NATIVE_CANARY')),'Disabled source reached a provider')
   stage='native-index-cancel-reopen'
+  await panel.getByLabel('索引范围',{exact:true}).selectOption('all')
   const indexLifecycle=await cancelAndReopen(panel,'rebuildIndex','重建启用库索引');await panel.getByText(/已索引 \d+ 项，复用 \d+ 项/).waitFor()
   const bundle=await probe({action:'snapshotBundle',sessionIds:[story.sessionId,docStory.sessionId]})
   assert(bundle.database.payload.documents.length===1&&!Object.hasOwn(bundle.database.payload,'vectorIndex'),'Export included unrelated documents or derived cache')

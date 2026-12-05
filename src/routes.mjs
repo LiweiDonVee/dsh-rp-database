@@ -1,9 +1,11 @@
-import {DatabaseError} from './core.mjs'
+import {DatabaseError,validateIndexScope} from './core.mjs'
 import {entryRef,sourceBindings} from './references.mjs'
 
 const fields={state:['sessionId'],database:['databaseId','version'],source:['sourceId'],create:['name','expectedRevision'],import:['rawText','name','expectedRevision'],save:['database','expectedRevision'],bind:['sessionId','databaseId','version','expectedRevision'],search:['sessionId','query','limit'],bindSources:['sessionId','sources','expectedRevision','resetOverlay'],effectiveV2:['sessionId'],catalogV2:['sessionId'],readV2:['sessionId','refs'],searchV2:['sessionId','query','limit']}
-Object.assign(fields,{importDocument:['name','mimeType','dataBase64','text','requestId','expectedRevision'],document:['documentId','version'],indexState:[],rebuildIndex:['databaseIds'],contentRevision:[]})
+const indexFields=['databaseId','version','sessionId']
+Object.assign(fields,{importDocument:['name','mimeType','dataBase64','text','requestId','expectedRevision'],document:['documentId','version'],indexState:indexFields,rebuildIndex:[...indexFields,'databaseIds'],contentRevision:[]})
 const writes=new Set(['create','import','save','bind','bindSources','importDocument'])
+const indexStreamType='application/x-ndjson'
 const id=value=>typeof value==='string'&&value.trim().length>0&&value.length<=256
 const object=value=>value!==null&&typeof value==='object'&&!Array.isArray(value)
 const failure=(status,code,message,receiptId)=>Response.json({error:{code,message,...code==='TURN_ALREADY_COMMITTED'&&typeof receiptId==='string'?{receiptId}:{}}},{status,headers:{'cache-control':'no-store'}})
@@ -33,24 +35,67 @@ function valid(input){
     if(input.text!==undefined&&(typeof input.text!=='string'||input.text.length>8_000_000)||input.dataBase64!==undefined&&(typeof input.dataBase64!=='string'||input.dataBase64.length>32_000_000))return false
   }
   if(input.action==='document'&&!id(input.documentId))return false
-  if(input.action==='rebuildIndex'&&input.databaseIds!==undefined&&(!Array.isArray(input.databaseIds)||input.databaseIds.some(value=>!id(value))))return false
+  if(['indexState','rebuildIndex'].includes(input.action)){
+    try{validateIndexScope(input)}catch{return false}
+    if(input.databaseId!==undefined&&!id(input.databaseId)||input.databaseIds?.some(value=>!id(value)))return false
+  }
   return true
 }
+function errorDetails(error){
+  if(error instanceof DatabaseError||error?.name==='DatabaseError')return{status:error.status??400,code:error.code,message:error.message,receiptId:error.receiptId}
+  if(error?.name==='AbortError')return{status:499,code:'CANCELLED',message:'The request was cancelled'}
+  return{status:503,code:'UNAVAILABLE',message:'Database is temporarily unavailable'}
+}
 function errorResponse(error){
-  if(error instanceof DatabaseError||error?.name==='DatabaseError')return failure(error.status??400,error.code,error.message,error.receiptId)
-  if(error?.name==='AbortError')return failure(499,'CANCELLED','The request was cancelled')
-  return failure(503,'UNAVAILABLE','Database is temporarily unavailable')
+  const{status,code,message,receiptId}=errorDetails(error)
+  return failure(status,code,message,receiptId)
 }
 
 /** Exact owner Connection operations; no arbitrary Remote or URL forwarding. */
 export function createDatabaseRoutes(service){
   let stopped=false;const streams=new Set()
+  function rebuildResponse(args,requestSignal){
+    const lifetime=new AbortController(),signal=AbortSignal.any([requestSignal,lifetime.signal]),encoder=new TextEncoder()
+    let active=true,output
+    const stop=cancelled=>{
+      if(!active)return
+      active=false;streams.delete(stop);requestSignal.removeEventListener('abort',disconnect)
+      lifetime.abort()
+      if(cancelled!==true)output.close()
+    }
+    const disconnect=()=>stop()
+    const body=new ReadableStream({
+      start(controller){
+        output=controller
+        streams.add(stop);requestSignal.addEventListener('abort',disconnect,{once:true})
+        if(signal.aborted){stop();return}
+        const emit=frame=>{if(active)controller.enqueue(encoder.encode(JSON.stringify(frame)+'\n'))}
+        void (async()=>{
+          try{
+            const result=await service.rebuildIndex({...args,signal,onProgress:progress=>emit({type:'progress',...progress})})
+            emit({type:'result',result})
+          }catch(cause){
+            const{status,...error}=errorDetails(cause)
+            emit({type:'error',status,error})
+          }finally{stop()}
+        })()
+      },
+      cancel(){stop(true)},
+    })
+    return new Response(body,{headers:{'content-type':indexStreamType+'; charset=utf-8','cache-control':'no-store'}})
+  }
   return{
     async request(request){
       if(stopped)return failure(503,'UNAVAILABLE','Database has been unloaded')
       let input;try{input=await request.json()}catch{return failure(400,'INVALID_REQUEST','A JSON operation is required')}
       if(!valid(input))return failure(400,'INVALID_REQUEST','Invalid database operation')
-      try{request.signal.throwIfAborted();const{action,...args}=input;return Response.json(await service[action]({...args,signal:request.signal}),{headers:{'cache-control':'no-store'}})}catch(error){return errorResponse(error)}
+      try{
+        request.signal.throwIfAborted()
+        const{action,...args}=input
+        const streaming=request.headers.get('accept')?.split(',').some(value=>value.split(';',1)[0].trim().toLowerCase()===indexStreamType)
+        if(action==='rebuildIndex'&&streaming)return rebuildResponse(args,request.signal)
+        return Response.json(await service[action]({...args,signal:request.signal}),{headers:{'cache-control':'no-store'}})
+      }catch(error){return errorResponse(error)}
     },
     async events(request){
       if(stopped)return failure(503,'UNAVAILABLE','Database has been unloaded')

@@ -56,49 +56,57 @@ test('embedding and rerank actually receive enabled documents and the abort sign
   assert.deepEqual(result.required, ['must']);
 });
 
-test('both provider I/Os start once before either completes and fusion is independent of completion order', async () => {
+test('reranking waits for keyword and embedding fusion through either embedding entry point', async () => {
   const { createRetriever, retrievalDocument } = await import('../src/retrieval.mjs');
-  const vectors = [[1, 0], [0, 1], [1, 0], [0, 0.5]], ranks = [{ index: 2, score: 0.8 }, { index: 1, score: 0.8 }];
+  const vectors = [[1, 0], [0, 1], [1, 0], [0, 0.5]], ranks = [{ index: 2, score: 0.8 }, { index: 0, score: 0.8 }];
   const documents = entries.slice(0, 3).map(entry => retrievalDocument({ keywords: [], tags: [], notes: '', ...entry }));
   const expected = {
     candidates: [
-      { id: 'hero', score: 1 / 61, reasons: ['embedding', 'rerank'] },
+      { id: 'hero', score: 1 / 61, reasons: ['title', 'lexical', 'embedding', 'rerank'] },
       { id: 'must', score: 1 / 62, reasons: ['embedding', 'rerank'] },
-      { id: 'moon-city', score: 1 / 63, reasons: ['title', 'lexical', 'embedding'] },
+      { id: 'moon-city', score: 1 / 63, reasons: ['embedding'] },
     ], required: ['must'], degraded: [],
   };
-  for (const indexed of [false, true]) for (const rerankFirst of [false, true]) {
+  for (const indexed of [false, true]) {
     const embedding = Promise.withResolvers(), reranking = Promise.withResolvers(), calls = [], signal = new AbortController().signal;
     const receiveEmbedding = (texts, receivedSignal) => {
-      calls.push('embedding'); assert.deepEqual(texts, ['月城', ...documents]); assert.equal(receivedSignal, signal); return embedding.promise;
+      calls.push('embedding'); assert.deepEqual(texts, ['旅人', ...documents]); assert.equal(receivedSignal, signal); return embedding.promise;
     };
     const retriever = createRetriever({
       ...(indexed ? { embedEntries: input => { assert.deepEqual(input.entries.map(entry => entry.id), ['moon-city', 'hero', 'must']); return receiveEmbedding([input.query, ...input.documents], input.signal); }, embed: () => assert.fail('indexed lookup must not also call embed') } : { embed: receiveEmbedding }),
-      rerank: input => { calls.push('reranking'); assert.equal(input.query, '月城'); assert.deepEqual(input.documents, documents); assert.equal(input.signal, signal); return reranking.promise; },
+      rerank: input => { calls.push('reranking'); assert.equal(input.query, '旅人'); assert.deepEqual(input.documents, [documents[1], documents[0], documents[2]]); assert.equal(input.signal, signal); return reranking.promise; },
     });
-    const pending = retriever.search({ entries, query: '月城', signal });
+    const pending = retriever.search({ entries, query: '旅人', signal });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, ['embedding']);
+    embedding.resolve(vectors);
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(calls, ['embedding', 'reranking']);
-    if (rerankFirst) { reranking.resolve(ranks); await new Promise(resolve => setImmediate(resolve)); embedding.resolve(vectors); }
-    else { embedding.resolve(vectors); await new Promise(resolve => setImmediate(resolve)); reranking.resolve(ranks); }
+    reranking.resolve(ranks);
     assert.deepEqual(await pending, expected);
     assert.equal(calls.length, 2);
   }
 });
 
-test('parallel provider failures retain deterministic degradation and the surviving provider result', async () => {
+test('provider failures retain deterministic degradation and rerank only surviving candidates', async () => {
   const { createRetriever } = await import('../src/retrieval.mjs');
-  const vectors = [[1, 0], [0, 1], [1, 0], [0, 0.5]], ranks = [{ index: 1, score: 0.9 }];
+  const vectors = [[1, 0], [0, 1], [1, 0], [0, 0.5]];
   for (const embeddingFails of [false, true]) for (const rerankFails of [false, true]) {
     const embedding = Promise.withResolvers(); let rerankCalls = 0;
-    const pending = createRetriever({ embed: () => embedding.promise, rerank: () => { rerankCalls++; if (rerankFails) throw new Error('private rerank failure'); return ranks; } }).search({ entries, query: '月城' });
+    const pending = createRetriever({ embed: () => embedding.promise, rerank: ({ documents }) => {
+      rerankCalls++;
+      if (rerankFails) throw new Error('private rerank failure');
+      assert.equal(documents.length, embeddingFails ? 1 : 3);
+      return [{ index: embeddingFails ? 0 : documents.findIndex(text => text.includes('南方港口')), score: 0.9 }];
+    } }).search({ entries, query: '月城' });
     await new Promise(resolve => setImmediate(resolve));
-    assert.equal(rerankCalls, 1);
+    assert.equal(rerankCalls, 0);
     if (embeddingFails) embedding.reject(new Error('private embedding failure')); else embedding.resolve(vectors);
     const result = await pending;
+    assert.equal(rerankCalls, 1);
     assert.deepEqual(result.degraded, [...embeddingFails ? ['embedding_failed'] : [], ...rerankFails ? ['reranking_failed'] : []]);
     assert.deepEqual(result.required, ['must']);
-    assert.equal(result.candidates[0].id, rerankFails ? 'moon-city' : 'hero');
+    assert.equal(result.candidates[0].id, rerankFails || embeddingFails ? 'moon-city' : 'hero');
     assert.equal(result.candidates.some(item => item.reasons.includes('embedding')), !embeddingFails);
     assert.equal(result.candidates.some(item => item.reasons.includes('rerank')), !rerankFails);
     assert.ok(!JSON.stringify(result).includes('private'));
@@ -115,29 +123,61 @@ test('empty and disabled inputs start no requests while limit zero retains requi
   assert.equal(embeddingCalls, 1); assert.equal(rerankCalls, 1);
 });
 
-test('cancellation reaches both original requests and observes a late sibling rejection', async t => {
+test('cancellation stops before rerank or reaches the active rerank request', async () => {
   const { createRetriever } = await import('../src/retrieval.mjs');
-  const controller = new AbortController(), embedding = Promise.withResolvers(), reranking = Promise.withResolvers(), signals = [], unhandled = [];
-  const onUnhandled = error => unhandled.push(error);
-  process.on('unhandledRejection', onUnhandled); t.after(() => process.off('unhandledRejection', onUnhandled));
-  const pending = createRetriever({ embed: (_texts, signal) => { signals.push(signal); return embedding.promise; }, rerank: ({ signal }) => { signals.push(signal); return reranking.promise; } }).search({ entries, query: '月城', signal: controller.signal });
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(signals, [controller.signal, controller.signal]);
-  const rejected = assert.rejects(pending, { name: 'AbortError', message: 'Retrieval aborted' });
-  controller.abort(); embedding.reject(new DOMException('provider cancellation', 'AbortError')); await rejected;
-  reranking.reject(new Error('late private provider failure'));
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(unhandled, []);
+  for (const phase of ['embedding', 'reranking']) {
+    const controller = new AbortController(), active = Promise.withResolvers(), signals = [];
+    const pending = createRetriever({
+      embed: (_texts, signal) => { signals.push(signal); return phase === 'embedding' ? active.promise : [[1], [1], [1], [1]]; },
+      rerank: ({ signal }) => { signals.push(signal); return active.promise; },
+    }).search({ entries, query: '月城', signal: controller.signal });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(signals, Array(phase === 'embedding' ? 1 : 2).fill(controller.signal));
+    const rejected = assert.rejects(pending, { name: 'AbortError', message: 'Retrieval aborted' });
+    controller.abort();
+    active.reject(new Error('private provider cancellation'));
+    await rejected;
+    assert.equal(signals.length, phase === 'embedding' ? 1 : 2);
+  }
+  const controller = new AbortController(); controller.abort();
   let calls = 0;
   await assert.rejects(createRetriever({ embed: () => { calls++; }, rerank: () => { calls++; } }).search({ entries, query: '月城', signal: controller.signal }), { name: 'AbortError' });
   assert.equal(calls, 0);
 });
 
-test('rerank-only retrieval considers enabled documents outside lexical matches', async () => {
+test('no relevance candidates skip reranking without sending required or unrelated entries', async () => {
   const { createRetriever } = await import('../src/retrieval.mjs');
-  const result = await createRetriever({ rerank: async ({ documents }) => [{ index: documents.findIndex(text => text.includes('南方港口')), score: 0.8 }] }).search({ entries, query: 'seafarer', limit: 1 });
-  assert.equal(result.candidates[0].id, 'hero');
-  assert.deepEqual(result.degraded, ['embedding_unconfigured']);
+  for (const query of ['seafarer', '']) for (const embeddingFails of [false, true]) {
+    let rerankCalls = 0;
+    const result = await createRetriever({
+      ...embeddingFails ? { embed: async () => { throw new Error('private embedding failure'); } } : {},
+      rerank: async () => { rerankCalls++; return []; },
+    }).search({ entries, query, limit: 1 });
+    assert.equal(rerankCalls, 0);
+    assert.deepEqual(result, { candidates: [], required: ['must'], degraded: [embeddingFails ? 'embedding_failed' : 'embedding_unconfigured'] });
+  }
+});
+
+test('rerank shortlist is capped independently of corpus and final limit and remaps provider indices', async () => {
+  const { createRetriever } = await import('../src/retrieval.mjs');
+  const matches = Array.from({ length: 40 }, (_, index) => ({ id: `candidate-${index}`, title: `Harbor ${index}`, content: 'Matched material', mode: 'auto' }));
+  const corpus = [entries[2], ...Array.from({ length: 12 }, (_, index) => ({ id: `unrelated-${index}`, title: 'Other material', content: 'Unrelated', mode: 'auto' })), ...matches, entries[3]];
+  const expectedOrder = ['candidate-23', 'candidate-0', ...matches.map(entry => entry.id).filter(id => !['candidate-23', 'candidate-0'].includes(id))];
+  for (const limit of [1, 35, 100]) {
+    let rerankCalls = 0;
+    const result = await createRetriever({ rerank: async ({ documents }) => {
+      rerankCalls++;
+      assert.equal(documents.length, 24);
+      assert.deepEqual(documents.map(text => text.split('\n')[0]), matches.slice(0, 24).map(entry => entry.title));
+      assert.ok(documents.every(text => !text.includes('Always included') && !text.includes('Unrelated') && !text.includes('Secret forbidden text')));
+      return [{ index: 23, score: 0.9 }, { index: 0, score: 0.8 }];
+    } }).search({ entries: corpus, query: 'harbor', limit });
+    assert.equal(rerankCalls, 1);
+    assert.deepEqual(result.candidates.map(item => item.id), expectedOrder.slice(0, limit));
+    assert.deepEqual(result.required, ['must']);
+    assert.deepEqual(result.degraded, ['embedding_unconfigured']);
+    assert.ok(result.candidates.filter(item => item.reasons.includes('rerank')).every(item => ['candidate-23', 'candidate-0'].includes(item.id)));
+  }
 });
 
 test('malformed embeddings degrade to lexical results without semantic success', async () => {
@@ -152,7 +192,7 @@ test('malformed embeddings degrade to lexical results without semantic success',
 
 test('malformed rerank indices and scores degrade without replacing lexical rank', async () => {
   const { createRetriever } = await import('../src/retrieval.mjs');
-  for (const ranks of [[{ index: 99, score: 1 }], [{ index: -1, score: 1 }], [{ index: 0.5, score: 1 }], [{ index: 0, score: NaN }], [{ index: 0, score: 1 }, { index: 0, score: 2 }], {}]) {
+  for (const ranks of [[{ index: 99, score: 1 }], [{ index: 1, score: 1 }], [{ index: -1, score: 1 }], [{ index: 0.5, score: 1 }], [{ index: 0, score: NaN }], [{ index: 0, score: 1 }, { index: 0, score: 2 }], {}]) {
     const result = await createRetriever({ rerank: async () => ranks }).search({ entries, query: '月城' });
     assert.equal(result.candidates[0].id, 'moon-city');
     assert.ok(result.degraded.includes('reranking_failed'));
@@ -226,6 +266,88 @@ test('HTTP abort signal is forwarded and abort errors stay sanitized', async () 
   await assert.rejects(embed(['one'], controller.signal), { name: 'AbortError', message: 'Retrieval aborted' });
 });
 
+const batchedTexts = Array.from({ length: 65 }, (_, index) => String(index));
+
+test('HTTP embedding respects the 32-item limit and keeps input order across reversed replies', { timeout: 10000 }, async t => {
+  const { createHttpRetrieval } = await import('../src/retrieval.mjs');
+  const calls = [], completed = [];
+  const second = Promise.withResolvers();
+  const server = createServer(async (request, response) => {
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    const { input } = JSON.parse(body);
+    const start = Number(input[0]);
+    calls.push([start, input.length]);
+    if (input.length > 32) { response.writeHead(400).end(); return; }
+    if (start === 0) await second.promise;
+    const data = input.map((text, index) => ({ index, embedding: [Number(text), 1] })).reverse();
+    completed.push(start);
+    response.setHeader('content-type', 'application/json');
+    response.end(JSON.stringify({ data }));
+    if (start === 32) second.resolve();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => {
+    second.resolve();
+    return new Promise((resolve, reject) => {
+      server.close(error => error ? reject(error) : resolve());
+      server.closeAllConnections();
+    });
+  });
+  const config = { baseURL: `http://127.0.0.1:${server.address().port}/v1`, model: 'local-test-only' };
+  const { embed } = createHttpRetrieval({ embedding: config });
+  assert.deepEqual(await embed(batchedTexts), batchedTexts.map(text => [Number(text), 1]));
+  assert.deepEqual(calls.sort(([a], [b]) => a - b), [[0, 32], [32, 32], [64, 1]]);
+  assert.deepEqual(completed, [32, 0, 64]);
+});
+
+test('HTTP embedding rejects a dimension mismatch before sending the remaining batch', async () => {
+  const { createHttpRetrieval } = await import('../src/retrieval.mjs');
+  const calls = [];
+  const { embed } = createHttpRetrieval({
+    embedding: { baseURL: 'https://retrieval.example', model: 'fixture' },
+    fetch: async (_url, { body }) => {
+      const { input } = JSON.parse(body);
+      calls.push(input[0]);
+      const embedding = input[0] === '0' ? [1, 2] : [1];
+      return { ok: true, json: async () => ({ data: input.map(() => ({ embedding })) }) };
+    },
+  });
+  await assert.rejects(embed(batchedTexts), { code: 'RETRIEVAL_PROVIDER_ERROR', status: 502 });
+  assert.deepEqual(calls, ['0', '32']);
+});
+
+test('HTTP embedding stops after a batch error or caller cancellation', { timeout: 10000 }, async () => {
+  const { createHttpRetrieval } = await import('../src/retrieval.mjs');
+  for (const fail of [true, false]) {
+    const controller = new AbortController();
+    const calls = [];
+    const started = Promise.withResolvers();
+    const { embed } = createHttpRetrieval({
+      embedding: { baseURL: 'https://retrieval.example', model: 'fixture' },
+      fetch: async (_url, { signal }) => {
+        calls.push(signal);
+        if (calls.length === 2) {
+          started.resolve();
+          if (fail) return { ok: false };
+        }
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      },
+    });
+    const pending = embed(batchedTexts, controller.signal);
+    const expected = fail ? { code: 'RETRIEVAL_PROVIDER_ERROR', status: 502 } : { name: 'AbortError', message: 'Retrieval aborted' };
+    const rejected = assert.rejects(pending, expected);
+    await started.promise;
+    if (!fail) controller.abort();
+    await rejected;
+    assert.equal(calls.length, 2);
+    assert.ok(calls.every(signal => signal.aborted));
+  }
+});
+
 test('cosine similarity ranks enabled vectors with deterministic ties and no lexical match', async () => {
   const { createRetriever } = await import('../src/retrieval.mjs');
   const result = await createRetriever({ embed: async () => [[1e308, 1e308], [-1, -1], [1, 1], [1, 1]] }).search({ entries, query: 'unrelated semantic phrase' });
@@ -243,7 +365,7 @@ test('HTTP adapters make real local HTTP embedding and reranking requests', asyn
     calls.push({ url: request.url, ...parsed });
     response.setHeader('content-type', 'application/json');
     if (request.url === '/v1/embeddings') response.end(JSON.stringify({ data: parsed.input.map((_text, index) => ({ index, embedding: index === 2 ? [1, 0] : [0, 1] })) }));
-    else response.end(JSON.stringify({ results: [{ index: 1, relevance_score: 0.9 }] }));
+    else response.end(JSON.stringify({ results: [{ index: parsed.documents.findIndex(text => text.includes('南方港口')), relevance_score: 0.9 }] }));
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -255,5 +377,6 @@ test('HTTP adapters make real local HTTP embedding and reranking requests', asyn
   assert.equal(calls.length, 2);
   assert.equal(calls[0].url, '/v1/embeddings');
   assert.equal(calls[1].url, '/v1/rerank');
+  assert.ok(calls[1].documents[2].includes('南方港口'));
   assert.ok(calls[0].input.every(text => !text.includes('Secret forbidden text')));
 });
