@@ -12,6 +12,7 @@ import {activeFactSource,factCommit} from './facts.mjs'
 import {factCapture} from './fact-review.mjs'
 import {extractText} from './documents.mjs'
 import {createVectorIndex} from './index-store.mjs'
+import {createReferenceRetrieval} from './reference-retrieval.mjs'
 import {restoreEnvelope,restoreTransport,sessionIds,validateCanonicalState} from './state-transfer.mjs'
 import {withSessionLineage} from './lineage.mjs'
 
@@ -28,9 +29,11 @@ function enabled(value){
 
 /** Standalone database owner, scoped Agent tools and optional retrieval providers. */
 export async function createDatabaseHost(ctx,options={}){
-  const store=options.store??createDatabaseStore({directory:options.directory??join(process.env.DSH_HOME??join(homedir(),'.dsh'),'app-data','rp-database')})
+  const directory=options.store?.directory??options.directory??join(process.env.DSH_HOME??join(homedir(),'.dsh'),'app-data','rp-database')
+  const store=options.store??createDatabaseStore({directory})
   const configured=createHttpRetrieval({embedding:options.embedding,reranking:options.reranking,fetch:options.fetch})
-  const index=createVectorIndex({store,embed:options.providers?.embed??configured.embed,config:options.embedding,onChange:()=>changed()})
+  const embed=options.providers?.embed??configured.embed
+  const index=createVectorIndex({store,embed,config:options.embedding,onChange:()=>changed()})
   const retriever=options.retriever??createRetriever({...configured,...options.providers,...index.embedEntries?{embedEntries:index.embedEntries}:{}})
   const readOwner=createOwnerReader(ctx),bindings=new Map(),subscribers=new Map(),operations=new Set(),forking=new Map()
   let stopped=false,adapter,unsubscribeSource,inheritance=Promise.resolve()
@@ -115,6 +118,7 @@ export async function createDatabaseHost(ctx,options={}){
   }
   const service={
     apiVersion:2,
+    referenceRetrieval:createReferenceRetrieval({directory:join(directory,'reference-index'),embedding:options.embedding,embed,run}),
     capabilities:Object.freeze({factReview:1,sessionLineage:1}),
     contentRevision:(input={})=>run(input.signal,()=>store.contentRevision()),
     exportContent:input=>run(input.signal,()=>{owner(input);return store.exportContent(input)}),

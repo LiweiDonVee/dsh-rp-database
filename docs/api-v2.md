@@ -124,6 +124,24 @@ SavedStory 在现有 owner payload 内使用 factReviewVersion=1 及显式验证
 
 子分支使用新的 child operationId/request hash 审批已确认候选。父分支未完成 intent 仅保留 origin audit，不形成 child reservation，也不能在 child 重绑定或 finalize。已完成继承事实保留原始因果证明；继承的 applied DecisionView 可供写作来源查询，不能当作 child 的可执行审批。原始捕获基线同时保留 Database 因果变化边界，后来的同 anchor 工作资料编辑不会被倒算进原始前态。
 
+## 参考片段检索
+
+在 Database 0.3.5 起，Host 插件可使用 `ctx.get('rpDatabase').referenceRetrieval`（`apiVersion === 1`）。
+
+```js
+status() // { configured: boolean, model: string | null }
+search({ query, chunks, limit = 4, cacheOnly = false, signal })
+  // { candidates: [{ id, score, reasons }], degraded: string[] }
+prepare({ chunks, signal })
+  // { indexedChunks, skippedChunks, degraded: string[] }
+```
+
+调用方提交已选的 `chunks: [{id, text}]`。每批最多 4096 段、共 2097152 个 UTF-16 代码单元，每段 1–1000 个 Unicode 码点，每个唯一非空 ID 最多 256 个代码单元。查询最多 2048 个代码单元，`limit` 为 0–64。候选使用本次提供的 ID，排序沿用 Database 的关键词与向量融合。余弦相似度为正的片段可凭向量进入候选，关键词命中可独立入选。同样正文可复用向量，即使调用方传入新 ID。选材与故事权限由调用方负责。
+
+Database 已配置的 embedding HTTP 提供方接收查询和缓存缺失的片段。普通搜索可准备缺失的向量。`prepare` 只计算缺失的片段向量，分组持久化进度，重复调用可继续。成功时 `indexedChunks` 是新增唯一向量数，`skippedChunks` 是重用过的向量或重复正文对应的段数。失败时保留已完成组。写作等热路径可传 `cacheOnly: true`，向量不齐时直接使用关键词并返回 `embedding_pending`，齐全时只提交查询。若查询返回新向量维度，该搜索以关键词继续，后续 `prepare` 可填充新维度。
+
+未配置或失败时返回 `embedding_unconfigured` 或 `embedding_failed`，取消会拒绝请求。参考检索只调用 embedding。派生向量保存在 Database 目录下的 `reference-index/state.json`，按模型、端点摘要和片段内容摘要隔离。文件只保留向量和索引元数据，故事 revision 和备份由现有世界库服务负责。此服务仅供宿主插件使用。
+
 ## 持久化与 HTTP
 
 单 state.json，schemaVersion 2、全局 revision、同进程目录写队列与原子 rename。v1 首次读取时原子迁移且不增加 revision，原件、基线、固定版本、带 anchor 的变化和 legacy 新增保持；新 v2 新增使用 @session。所有快照 detached。

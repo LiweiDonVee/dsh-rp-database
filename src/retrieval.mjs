@@ -5,6 +5,7 @@ const providerError = () => new DatabaseError('RETRIEVAL_PROVIDER_ERROR', 'Retri
 const rerankCandidateLimit = 24;
 const embeddingBatchSize = 32;
 const parallelEmbeddingBatches = 2;
+export const embeddingPending = Symbol('Embedding cache pending');
 function checkAbort(signal) { if (signal?.aborted) throw abort(); }
 const normalize = text => text.normalize('NFKC').toLocaleLowerCase();
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'word' });
@@ -57,7 +58,7 @@ function unit(vector) {
 }
 const cosine = (a, b) => a.reduce((sum, value, index) => sum + value * b[index], 0);
 
-export function createRetriever({ embed, rerank, embedEntries } = {}) {
+export function createRetriever({ embed, rerank, embedEntries, minCosineSimilarity = -Infinity } = {}) {
   if (embed !== undefined && typeof embed !== 'function' || rerank !== undefined && typeof rerank !== 'function' || embedEntries!==undefined&&typeof embedEntries!=='function') throw new DatabaseError('INVALID_RETRIEVAL_CONFIG', 'Retrieval providers must be functions');
   return {
     async search({ entries, query, limit = 12, signal, entryBindings }) {
@@ -78,17 +79,26 @@ export function createRetriever({ embed, rerank, embedEntries } = {}) {
           const values = embedEntries
             ? await embedEntries({ query, documents, entries: enabled, bindings: enabled.map(entry => entryBindings?.get(entry.id)), signal })
             : await embed([query, ...documents], signal);
-          const vectors = validateVectors(values, enabled.length + 1).map(unit);
           checkAbort(signal);
-          const semantic = enabled.map((entry, index) => ({ id: entry.id, index, score: cosine(vectors[0], vectors[index + 1]) })).sort((a, b) => b.score - a.score || a.index - b.index);
-          for (const item of scores.values()) item.score = 0;
-          lexicalRanks.forEach((item, index) => { scores.get(item.id).score += 1 / (61 + index); });
-          semantic.forEach((item, index) => {
-            const old = scores.get(item.id) ?? { id: item.id, index: item.index, score: 0, reasons: [] };
-            old.score += 1 / (61 + index);
-            old.reasons.push('embedding');
-            scores.set(item.id, old);
-          });
+          if (values === embeddingPending) {
+            degraded.push('embedding_pending');
+          } else {
+            const vectors = validateVectors(values, enabled.length + 1).map(unit);
+            const semantic = [];
+            enabled.forEach((entry, index) => {
+              const score = cosine(vectors[0], vectors[index + 1]);
+              if (score > minCosineSimilarity) semantic.push({ id: entry.id, index, score });
+            });
+            semantic.sort((a, b) => b.score - a.score || a.index - b.index);
+            for (const item of scores.values()) item.score = 0;
+            lexicalRanks.forEach((item, index) => { scores.get(item.id).score += 1 / (61 + index); });
+            semantic.forEach((item, index) => {
+              const old = scores.get(item.id) ?? { id: item.id, index: item.index, score: 0, reasons: [] };
+              old.score += 1 / (61 + index);
+              old.reasons.push('embedding');
+              scores.set(item.id, old);
+            });
+          }
         } catch (cause) {
           if (signal?.aborted || cause?.name === 'AbortError') throw abort();
           degraded.push('embedding_failed');

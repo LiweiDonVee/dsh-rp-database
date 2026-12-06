@@ -199,6 +199,7 @@ export function createDatabaseStore({ directory }) {
     return structuredClone(result.value);
   })});
   return {
+    directory:root,
     stageFactCandidate:(input,options)=>reviewStorage.stage(input,options),
     recordFactDecision:(input,options)=>reviewStorage.record(input,options),
     finalizeFactDecision:(input,options)=>reviewStorage.finalize(input,options),

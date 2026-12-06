@@ -8,17 +8,17 @@
 
 ## 安装
 
-0.3.4 要求官方 DSH 0.2.2-rc.1 或后续受支持的 0.2.x，Node24。旧 0.1.1 在 rc.2 的历史验收仍保留；新版本不宣称已验过 rc.2。使用构建或正式 Release 的 `dsh-rp-database-0.3.4.tgz`，完全退出 DSH 后执行，再重启：
+0.3.5 需要 DSH `>=0.2.2-rc.1 <0.3.0-0`。从 [GitHub Release](https://github.com/LiweiDonVee/dsh-rp-database/releases/tag/v0.3.5) 下载 `dsh-rp-database-0.3.5.tgz`，完全退出 DSH 后按以下命令安装，再重启。
 
 ```powershell
-dsh plugin --profile desktop add ./dsh-rp-database-0.3.4.tgz
+dsh plugin --profile desktop add ./dsh-rp-database-0.3.5.tgz
 ```
 
 Web 模式将 desktop 改为 web。安装 RP Studio 1.5.0 时从 **RP ▾ → 数据库** 打开；单独安装时点击会话顶部 **数据库**，也可从右侧新增页签进入 **故事数据库**。Windows 找不到 dsh 时可使用默认官方启动器：
 
 ```powershell
 $dshCli = Join-Path $env:LOCALAPPDATA 'Programs/DeepSeek Harness/resources/runtime/cli/bin/dsh.cmd'
-& $dshCli plugin --profile desktop add ./dsh-rp-database-0.3.4.tgz
+& $dshCli plugin --profile desktop add ./dsh-rp-database-0.3.5.tgz
 ```
 
 ## 使用
@@ -89,6 +89,14 @@ $dshCli = Join-Path $env:LOCALAPPDATA 'Programs/DeepSeek Harness/resources/runti
 
 检索产生候选而不替 GM 决定。配合 [RP Context](https://github.com/LiweiDonVee/dsh-rp-context)，中间模型能重新搜索整个启用库、读原候选之外的条目、修改允许的会话资料并排序选材。配合 [RP 最后一步](https://github.com/LiweiDonVee/dsh-rp-last-step)，正式正文消费冻结快照。
 
+### 为参考材料配置语义搜索
+
+参考材料 0.2.0 使用 Database 0.3.5 已配置的 `embedding`。若已有向量模型配置，直接在故事里打开开关即可。首次设置时，在 DSH 插件管理中打开 `rp-database` 的配置，填写上面的 `baseURL`、`model`，以及服务要求的 `apiKey`。参考书目搜索只需 embedding。
+
+在 **参考材料 → 书目库 → 导入书目** 把 TXT 或 Markdown 作为 **书籍正文** 导入。回到 **本故事**，选择含正文的书目并打开 **语义搜索**。可在 **检索片段** 输入场景来检查命中。面板会显示当前向量模型。[导入与搜索完整步骤](https://github.com/LiweiDonVee/dsh-rp-references/blob/v0.2.0/README.md#导入长文)
+
+书目搜索调用 Database 的 `referenceRetrieval` 服务，使用独立的片段向量缓存。首次启用会向所配置的服务提交选中书目里尚未缓存的片段，之后的检索会提交检索词。索引准备期间，写作可使用关键词结果。书目片段不会加入世界书候选。[Host 接口](docs/api-v2.md#参考片段检索)
+
 ## 工具与服务
 
 绑定会话获得 `rp_db_catalog`、`rp_db_read`、`rp_db_search`、`rp_db_patch`，工具只处理实际调用 Agent 的会话。工具保持 entryIds/operations[].id 字段，值使用目录给出的 entryKey；旧单来源 legacy 槽位可继续使用无歧义裸 ID。修改要求当前 revision；一个批次全部通过才提交。来源数据库 ID 和版本不由模型改动。
@@ -116,9 +124,9 @@ pnpm package
 [架构说明](docs/architecture.md) · [验收记录](docs/acceptance.md) · [更新记录](CHANGELOG.md)
 
 
-## DSH 0.2.2 compatibility
+## DSH 0.2.2 story-fork compatibility
 
-This release requires DSH `>=0.2.2-rc.1 <0.3.0-0`; the exact integration target is Desktop `0.2.2-rc.1`. Future versions in that range have not been individually accepted. Install Database/Context `0.3.2`, LastStep `0.4.2`, and GM/StoryKit `0.2.2` together when using story forks or saved-story restoration.
+The original story-fork and saved-story integration check used Desktop `0.2.2-rc.1`, Database/Context `0.3.2`, Last Step `0.4.2`, and GM/StoryKit `0.2.2`. Reference-book search in Database `0.3.5` was verified separately on DSH `0.2.2-rc.5`.
 
 DSH 0.2.2 ordinary forks preserve a verified event prefix without adding a parent to the canonical Session header. The host-only `rpGM.sessionLineage({sessionId, signal})` returns `{sessionId, parentSessionId: string | null, inheritedEventCount}` from GM's existing durable binding and actual Session observations. RP owners derive ancestry from this result; canonical headers and event logs retain their original bytes. Conflicting legacy header parents or changed prefixes are rejected.
 

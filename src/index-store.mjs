@@ -1,11 +1,12 @@
 import {textHash} from './documents.mjs'
 import {fingerprint} from './facts.mjs'
-import {retrievalDocument,validateVectors} from './retrieval.mjs'
+import {embeddingPending,retrievalDocument,validateVectors} from './retrieval.mjs'
 
 const valid=(vector,dimension)=>Number.isSafeInteger(dimension)&&dimension>0&&Array.isArray(vector)&&vector.length===dimension&&vector.every(value=>typeof value==='number'&&Number.isFinite(value))
 const cacheHash=(text,provenance)=>textHash(JSON.stringify([textHash(text),provenance?.extractionVersion??'entry-text-v1',provenance?.chunkingVersion??'entry-single-v1']))
 const enabled=entry=>entry.mode!=='disabled'
 const rebuildGroupSize=64
+const referencePrepareGroupSize=256
 
 function target(entry,text=retrievalDocument(entry),binding=entry.vectorBinding){
   const hash=cacheHash(text,entry.provenance)
@@ -17,8 +18,8 @@ function target(entry,text=retrievalDocument(entry),binding=entry.vectorBinding)
 
 const linked=(binding,cached)=>cached.bindings[binding.key]?.hash===binding.value.hash
 
-export function createVectorIndex({store,embed,config,onChange=()=>{}}){
-  const identity=config&&embed?{provider:new URL(config.baseURL).href.replace(/\/+$/,''),model:config.model,policy:'retrieval-fields-v2'}:null
+export function createVectorIndex({store,embed,config,cacheIdentity,onChange=()=>{}}){
+  const identity=config&&embed?(cacheIdentity??{provider:new URL(config.baseURL).href.replace(/\/+$/,''),model:config.model,policy:'retrieval-fields-v2'}):null
   const unconfigured=embed?'EMBEDDING_IDENTITY_REQUIRED':'EMBEDDING_UNCONFIGURED'
 
   async function recordFailure(error,signal,onPersist=onChange){
@@ -81,6 +82,50 @@ export function createVectorIndex({store,embed,config,onChange=()=>{}}){
     return{vectors:targets.map(({hash})=>values.get(hash)),indexedChunks:added.length,dimension}
   }
 
+  async function rebuildTargets(entries,{documents,signal,onProgress,scoped,groupSize=rebuildGroupSize}){
+    signal?.throwIfAborted()
+    const totalChunks=entries.length
+    if(!identity||!totalChunks){
+      onProgress?.({phase:'checking',readyChunks:0,totalChunks})
+      return{indexedChunks:0,skippedChunks:totalChunks,diagnostics:identity?[]:[{code:unconfigured,message:'需明确配置 embedding 提供方与模型后重建。'}]}
+    }
+    const targets=entries.map((entry,index)=>target(entry,documents?.[index]))
+    let ready=new Set(),indexedChunks=0,changed=false
+    const progress=phase=>onProgress?.({phase,readyChunks:ready.size,totalChunks})
+    const onPersist=()=>{changed=true}
+    try{
+      const snapshot=await readiness(targets,signal,scoped)
+      ready=snapshot.ready
+      progress('checking')
+      if(ready.size===totalChunks&&!snapshot.cached.lastErrorCode)return{indexedChunks,skippedChunks:totalChunks,diagnostics:[]}
+      let dimension=snapshot.cached.dimension,requiredDimension,offset=0
+      while(offset<totalChunks){
+        const group=targets.slice(offset,offset+groupSize)
+        const before=ready.size
+        const saved=await ensure(group,signal,requiredDimension,{onEmbed:()=>progress('embedding'),onPersist})
+        indexedChunks+=saved.indexedChunks
+        if(saved.indexedChunks||saved.dimension!==dimension)requiredDimension=saved.dimension
+        if(saved.dimension!==dimension){
+          // Earlier bindings may have been for the old dimension. Read the new partition and revisit that prefix.
+          dimension=saved.dimension
+          ready=(await readiness(targets,signal,scoped,dimension)).ready
+          offset=offset===0?group.length:0
+          progress('saved')
+        }else{
+          for(const row of group)ready.add(row.entry)
+          offset+=group.length
+          if(ready.size!==before)progress('saved')
+        }
+      }
+      return{indexedChunks,skippedChunks:totalChunks-indexedChunks,diagnostics:[]}
+    }catch(error){
+      try{await recordFailure(error,signal,onPersist)}catch(cause){if(signal?.aborted||cause?.name==='AbortError')throw cause}
+      return{indexedChunks,skippedChunks:Math.max(0,ready.size-indexedChunks),diagnostics:[{code:'EMBEDDING_FAILED',message:'本次重建中断。可以继续重建，已保存的向量会被复用。'}]}
+    }finally{
+      if(changed&&!onProgress)onChange()
+    }
+  }
+
   return{
     embedEntries:identity?async({query,documents,entries,bindings,signal})=>{
       try{
@@ -90,6 +135,21 @@ export function createVectorIndex({store,embed,config,onChange=()=>{}}){
         return[vector,...indexed.vectors]
       }catch(error){await recordFailure(error,signal);throw error}
     }:undefined,
+    embedCachedEntries:identity?async({query,documents,entries,signal})=>{
+      const targets=entries.map((entry,index)=>target(entry,documents[index]))
+      const {cached,ready}=await readiness(targets,signal,false)
+      if(ready.size!==targets.length)return embeddingPending
+      const [vector]=validateVectors(await embed([query],signal),1)
+      signal?.throwIfAborted()
+      if(vector.length!==cached.dimension){
+        // The next prepare can fill the new partition. This caller sends no chunk texts.
+        await store.cacheWrite(identity,vector.length,[],undefined,[],signal)
+        return embeddingPending
+      }
+      return[vector,...targets.map(({hash})=>cached.vectors[hash])]
+    }:undefined,
+    prepareEntries:({entries,documents,signal})=>
+      rebuildTargets(entries,{documents,signal,scoped:false,groupSize:referencePrepareGroupSize}),
     async state({entries,databaseId,version,signal}={}){
       signal?.throwIfAborted()
       const scoped=entries!==undefined||databaseId!==undefined
@@ -113,47 +173,7 @@ export function createVectorIndex({store,embed,config,onChange=()=>{}}){
     },
     async rebuild({entries,databaseId,version,databaseIds,signal,onProgress}={}){
       const active=(entries??await store.indexEntries({databaseId,version,databaseIds})).filter(enabled)
-      signal?.throwIfAborted()
-      const totalChunks=active.length
-      if(!identity||!totalChunks){
-        onProgress?.({phase:'checking',readyChunks:0,totalChunks})
-        return{indexedChunks:0,skippedChunks:totalChunks,diagnostics:identity?[]:[{code:unconfigured,message:'需明确配置 embedding 提供方与模型后重建。'}]}
-      }
-      const targets=active.map(entry=>target(entry))
-      let ready=new Set(),indexedChunks=0,changed=false
-      const progress=phase=>onProgress?.({phase,readyChunks:ready.size,totalChunks})
-      const onPersist=()=>{changed=true}
-      try{
-        const snapshot=await readiness(targets,signal,true)
-        ready=snapshot.ready
-        progress('checking')
-        if(ready.size===totalChunks&&!snapshot.cached.lastErrorCode)return{indexedChunks,skippedChunks:totalChunks,diagnostics:[]}
-        let dimension=snapshot.cached.dimension,requiredDimension,offset=0
-        while(offset<totalChunks){
-          const group=targets.slice(offset,offset+rebuildGroupSize)
-          const before=ready.size
-          const saved=await ensure(group,signal,requiredDimension,{onEmbed:()=>progress('embedding'),onPersist})
-          indexedChunks+=saved.indexedChunks
-          if(saved.indexedChunks||saved.dimension!==dimension)requiredDimension=saved.dimension
-          if(saved.dimension!==dimension){
-            // Earlier bindings may have been for the old dimension. Read the new partition and revisit that prefix.
-            dimension=saved.dimension
-            ready=(await readiness(targets,signal,true,dimension)).ready
-            offset=offset===0?group.length:0
-            progress('saved')
-          }else{
-            for(const row of group)ready.add(row.entry)
-            offset+=group.length
-            if(ready.size!==before)progress('saved')
-          }
-        }
-        return{indexedChunks,skippedChunks:totalChunks-indexedChunks,diagnostics:[]}
-      }catch(error){
-        try{await recordFailure(error,signal,onPersist)}catch(cause){if(signal?.aborted||cause?.name==='AbortError')throw cause}
-        return{indexedChunks,skippedChunks:Math.max(0,ready.size-indexedChunks),diagnostics:[{code:'EMBEDDING_FAILED',message:'本次重建中断。可以继续重建，已保存的向量会被复用。'}]}
-      }finally{
-        if(changed&&!onProgress)onChange()
-      }
+      return rebuildTargets(active,{signal,onProgress,scoped:true})
     },
   }
 }
