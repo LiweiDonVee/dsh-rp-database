@@ -126,21 +126,30 @@ SavedStory 在现有 owner payload 内使用 factReviewVersion=1 及显式验证
 
 ## 参考片段检索
 
-在 Database 0.3.5 起，Host 插件可使用 `ctx.get('rpDatabase').referenceRetrieval`（`apiVersion === 1`）。
+从 Database 0.3.5 起，Host 插件可使用 `ctx.get('rpDatabase').referenceRetrieval`（`apiVersion === 1`）。服务沿用 `rp-database` 的 `config.embedding`，通过同一适配器调用 `POST {baseURL}/embeddings`。所需字段为 `baseURL` 和 `model`，认证使用可选的 `apiKey`。参考检索只请求 embedding。
 
 ```js
 status() // { configured: boolean, model: string | null }
+inspect({ chunks, signal }) // 0.3.7+, Promise<{ readyChunks: number, totalChunks: number, degraded: string[] }>
 search({ query, chunks, limit = 4, cacheOnly = false, signal })
   // { candidates: [{ id, score, reasons }], degraded: string[] }
-prepare({ chunks, signal })
+prepare({ chunks, signal, onProgress })
   // { indexedChunks, skippedChunks, degraded: string[] }
 ```
 
-调用方提交已选的 `chunks: [{id, text}]`。每批最多 4096 段、共 2097152 个 UTF-16 代码单元，每段 1–1000 个 Unicode 码点，每个唯一非空 ID 最多 256 个代码单元。查询最多 2048 个代码单元，`limit` 为 0–64。候选使用本次提供的 ID，排序沿用 Database 的关键词与向量融合。余弦相似度为正的片段可凭向量进入候选，关键词命中可独立入选。同样正文可复用向量，即使调用方传入新 ID。选材与故事权限由调用方负责。
+调用方负责故事权限与选材，并传入 `chunks: [{id, text}]`。自 0.3.6 起，片段数组没有整批长度或条数上限。每段正文需为 1–1000 个 Unicode 码点的非空白文本，每个 ID 唯一、非空白且最多 256 个 UTF-16 代码单元。无效片段使请求以 `INVALID_REFERENCE_CHUNKS` 拒绝。查询需为非空白字符串，最多 2048 个 UTF-16 代码单元，`limit` 是 0–64 的整数。传入的 `signal` 中止时，异步操作以取消错误拒绝。
 
-Database 已配置的 embedding HTTP 提供方接收查询和缓存缺失的片段。普通搜索可准备缺失的向量。`prepare` 只计算缺失的片段向量，分组持久化进度，重复调用可继续。成功时 `indexedChunks` 是新增唯一向量数，`skippedChunks` 是重用过的向量或重复正文对应的段数。失败时保留已完成组。写作等热路径可传 `cacheOnly: true`，向量不齐时直接使用关键词并返回 `embedding_pending`，齐全时只提交查询。若查询返回新向量维度，该搜索以关键词继续，后续 `prepare` 可填充新维度。
+`status()` 同步报告向量配置与模型名，未配置时返回 `{ configured: false, model: null }`。连通性由实际向量请求检验。`inspect` 仅读取当前端点、模型和缓存活动维度，网络请求与缓存文件写入均为零。`totalChunks` 是传入的片段数，`readyChunks` 是已有有效向量的片段数，重复正文按片段分别计数。正常缺片时 `degraded` 仍为空，配置后传空数组返回 `0/0`。未配置时返回 `embedding_unconfigured`，缓存读取失败时返回 `embedding_failed`，两者的 `readyChunks` 均为 0。曾经失败的构建由当次 `prepare` 报告，已保存的片段仍可在重开后由 `inspect` 读回。
 
-未配置或失败时返回 `embedding_unconfigured` 或 `embedding_failed`，取消会拒绝请求。参考检索只调用 embedding。派生向量保存在 Database 目录下的 `reference-index/state.json`，按模型、端点摘要和片段内容摘要隔离。文件只保留向量和索引元数据，故事 revision 和备份由现有世界库服务负责。此服务仅供宿主插件使用。
+`prepare` 只为缺失的片段计算向量，分组持久化，每组至多 256 个片段，每个 HTTP 请求最多提交 32 段。自 0.3.6 起，可通过 `onProgress({phase, readyChunks, totalChunks})` 读取 `checking`、`embedding` 和 `saved` 阶段。成功时 `indexedChunks` 是新增唯一向量数，`skippedChunks` 是复用缓存或文本重复的片段数。遇到 `embedding_failed` 后可重试，已保存的组可复用。未配置时两项计数为 0，`degraded` 为 `['embedding_unconfigured']`。
+
+`search` 在本次提交的全部片段中返回候选，ID 沿用本次输入。语义检索成功时融合关键词与向量排序，正余弦相似度可独立入选。没有输入片段或 `limit` 为 0 时直接返回空候选。其余请求按以下规则调用向量服务。
+
+- 普通搜索（`cacheOnly: false`）先提交一次查询词，再按该查询向量的维度查缓存，分批提交缺失的片段文本并保存返回的向量。
+- `cacheOnly: true` 遇到缺片时直接返回关键词结果和 `embedding_pending`，不发请求。全数命中时只提交查询词。若返回的查询向量维度改变，切换缓存活动维度，并返回关键词结果和 `embedding_pending`。后续 `prepare` 可补齐新维度。
+- 未配置或向量步骤失败时返回关键词结果，分别标记 `embedding_unconfigured` 或 `embedding_failed`。
+
+参考向量和世界书向量分别缓存。参考缓存身份由规范化端点的摘要、模型和片段索引策略组成，再按向量维度与正文摘要查找。新 ID 下的相同正文可复用，正文变化读取新摘要，切换模型或端点读取对应缓存。0.3.6 读取旧 `reference-index/state.json`，新增批次以原子写入保存到 `reference-index/batches/`。索引文件只保存派生向量与索引元数据。
 
 ## 持久化与 HTTP
 

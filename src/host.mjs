@@ -116,9 +116,10 @@ export async function createDatabaseHost(ctx,options={}){
     if(receipt)activeFactSource(view,receipt.source,receipt.factRoundId?'review':receipt.kind)
     return receipt
   }
+  const reference=createReferenceRetrieval({directory:join(directory,'reference-index'),embedding:options.embedding,embed,run})
   const service={
     apiVersion:2,
-    referenceRetrieval:createReferenceRetrieval({directory:join(directory,'reference-index'),embedding:options.embedding,embed,run}),
+    referenceRetrieval:reference.service,
     capabilities:Object.freeze({factReview:1,sessionLineage:1}),
     contentRevision:(input={})=>run(input.signal,()=>store.contentRevision()),
     exportContent:input=>run(input.signal,()=>{owner(input);return store.exportContent(input)}),
@@ -248,7 +249,7 @@ export async function createDatabaseHost(ctx,options={}){
     selectFromSnapshot:selectEntries,
     authorize:(id,signal)=>run(signal,combined=>readOwner(id,combined)),
     subscribe(id,listener){const set=subscribers.get(id)??new Set();set.add(listener);subscribers.set(id,set);return()=>{set.delete(listener);if(!set.size)subscribers.delete(id)}},
-    async close(){if(stopped)return;stopped=true;unsubscribeSource?.();for(const life of operations)life.abort();adapter?.();subscribers.clear();bindings.clear()},
+    async close(){if(stopped)return;stopped=true;unsubscribeSource?.();for(const life of operations)life.abort();adapter?.();subscribers.clear();bindings.clear();await reference.close()},
   }
   adapter=registerDatabaseTools(ctx,service)
   unsubscribeSource=ctx.on('session/event',(session,event)=>{if(['user/message','assistant/message','tool/result','turn/end','command/run','command/done'].includes(event.type))changed(session.id)})

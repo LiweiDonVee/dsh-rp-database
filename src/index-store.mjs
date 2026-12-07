@@ -6,7 +6,7 @@ const valid=(vector,dimension)=>Number.isSafeInteger(dimension)&&dimension>0&&Ar
 const cacheHash=(text,provenance)=>textHash(JSON.stringify([textHash(text),provenance?.extractionVersion??'entry-text-v1',provenance?.chunkingVersion??'entry-single-v1']))
 const enabled=entry=>entry.mode!=='disabled'
 const rebuildGroupSize=64
-const referencePrepareGroupSize=256
+const referenceGroupSize=256
 
 function target(entry,text=retrievalDocument(entry),binding=entry.vectorBinding){
   const hash=cacheHash(text,entry.provenance)
@@ -30,10 +30,12 @@ export function createVectorIndex({store,embed,config,cacheIdentity,onChange=()=
   }
 
   async function readiness(targets,signal,scoped,dimension){
+    const hashes=[...new Set(targets.map(row=>row.hash))]
     const keys=scoped?targets.map(row=>row.binding.key):[]
-    const cached=await store.cacheRead(identity,dimension,targets.map(row=>row.hash),keys)
+    const cached=await store.cacheRead(identity,dimension,hashes,keys)
     signal?.throwIfAborted()
-    const ready=new Set(targets.filter(row=>valid(cached.vectors[row.hash],cached.dimension)&&(!scoped||linked(row.binding,cached))).map(row=>row.entry))
+    const available=new Set(hashes.filter(hash=>valid(cached.vectors[hash],cached.dimension)))
+    const ready=new Set(targets.filter(row=>available.has(row.hash)&&(!scoped||linked(row.binding,cached))).map(row=>row.entry))
     return{cached,ready}
   }
 
@@ -126,15 +128,27 @@ export function createVectorIndex({store,embed,config,cacheIdentity,onChange=()=
     }
   }
 
+  async function searchVectors({query,documents,entries,bindings,signal},groupSize=entries.length){
+    try{
+      const [queryVector]=validateVectors(await embed([query],signal),1)
+      const targets=entries.map((entry,index)=>target(entry,documents[index],bindings?.[index]))
+      const vectors=[queryVector]
+      for(let offset=0;offset<targets.length;offset+=groupSize){
+        const indexed=await ensure(targets.slice(offset,offset+groupSize),signal,queryVector.length)
+        for(const vector of indexed.vectors)vectors.push(vector)
+      }
+      return vectors
+    }catch(error){await recordFailure(error,signal);throw error}
+  }
+
   return{
-    embedEntries:identity?async({query,documents,entries,bindings,signal})=>{
-      try{
-        const vector=validateVectors(await embed([query],signal),1)[0]
-        const targets=entries.map((entry,index)=>target(entry,documents[index],bindings?.[index]))
-        const indexed=await ensure(targets,signal,vector.length)
-        return[vector,...indexed.vectors]
-      }catch(error){await recordFailure(error,signal);throw error}
-    }:undefined,
+    embedEntries:identity?searchVectors:undefined,
+    embedReferenceEntries:identity?input=>searchVectors(input,referenceGroupSize):undefined,
+    async inspectReferenceEntries({entries,signal}){
+      const targets=entries.map(entry=>target(entry,entry.content))
+      const {ready}=await readiness(targets,signal,false)
+      return ready.size
+    },
     embedCachedEntries:identity?async({query,documents,entries,signal})=>{
       const targets=entries.map((entry,index)=>target(entry,documents[index]))
       const {cached,ready}=await readiness(targets,signal,false)
@@ -148,8 +162,8 @@ export function createVectorIndex({store,embed,config,cacheIdentity,onChange=()=
       }
       return[vector,...targets.map(({hash})=>cached.vectors[hash])]
     }:undefined,
-    prepareEntries:({entries,documents,signal})=>
-      rebuildTargets(entries,{documents,signal,scoped:false,groupSize:referencePrepareGroupSize}),
+    prepareEntries:({entries,documents,signal,onProgress})=>
+      rebuildTargets(entries,{documents,signal,onProgress,scoped:false,groupSize:referenceGroupSize}),
     async state({entries,databaseId,version,signal}={}){
       signal?.throwIfAborted()
       const scoped=entries!==undefined||databaseId!==undefined

@@ -1,27 +1,29 @@
 import {DatabaseError} from './core.mjs'
 import {fingerprint} from './facts.mjs'
 import {createVectorIndex} from './index-store.mjs'
+import {createReferenceCache} from './reference-cache.mjs'
 import {createRetriever} from './retrieval.mjs'
-import {createDatabaseStore} from './store.mjs'
 
-const maxChunks=4096
 const maxChunkCodePoints=1000
-const maxCorpusLength=2*1024*1024
+
+function exceedsChunkLength(text){
+  if(text.length<=maxChunkCodePoints)return false
+  if(text.length>2*maxChunkCodePoints)return true
+  let points=0
+  for(const _point of text)if(++points>maxChunkCodePoints)return true
+  return false
+}
 
 function referenceEntries(chunks) {
-  if(!Array.isArray(chunks)||chunks.length>maxChunks)
-    throw new DatabaseError('INVALID_REFERENCE_CHUNKS', 'Reference chunks must be an array of at most 4096 items')
+  if(!Array.isArray(chunks))
+    throw new DatabaseError('INVALID_REFERENCE_CHUNKS', 'Reference chunks must be an array')
   const entries=[],ids=new Set()
-  let corpusLength=0
   for(const chunk of chunks) {
     const {id,text}=chunk??{}
     if(typeof id!=='string'||!id.trim()||id.length>256||ids.has(id))
       throw new DatabaseError('INVALID_REFERENCE_CHUNKS', 'Reference chunks require unique IDs of at most 256 code units')
-    if(typeof text!=='string'||text.length>2*maxChunkCodePoints||!text.trim()||[...text].length>maxChunkCodePoints)
+    if(typeof text!=='string'||exceedsChunkLength(text)||!text.trim())
       throw new DatabaseError('INVALID_REFERENCE_CHUNKS', 'Each reference chunk requires up to 1000 code points of text')
-    corpusLength+=text.length
-    if(corpusLength>maxCorpusLength)
-      throw new DatabaseError('INVALID_REFERENCE_CHUNKS', 'Reference chunks may contain at most 2097152 code units in total')
     ids.add(id)
     entries.push({id,content:text})
   }
@@ -32,22 +34,35 @@ const chunkTexts=entries=>entries.map(({content})=>content)
 
 export function createReferenceRetrieval({directory,embedding,embed,run}) {
   const configured=Boolean(embedding&&embed),model=configured?embedding.model:null
-  const store=createDatabaseStore({directory})
   // Keep the endpoint and credentials in the existing HTTP adapter. The cache only needs the endpoint fingerprint.
   const cacheIdentity=configured?{
     provider:fingerprint(new URL(embedding.baseURL).href.replace(/\/+$/u,'')),
     model,
     policy:'reference-chunk-text-v1',
   }:undefined
-  const index=createVectorIndex({store,embed,config:embedding,cacheIdentity})
+  const cache=configured?createReferenceCache(directory,cacheIdentity):undefined
+  const index=createVectorIndex({store:cache?.store,embed,config:embedding,cacheIdentity})
   const makeRetriever=embedEntries=>createRetriever({
-    minCosineSimilarity:0,
-    embedEntries:embedEntries&& (input=>embedEntries({...input,documents:chunkTexts(input.entries)})),
+    minCosineSimilarity:0,embedEntries,embeddingDocument:entry=>entry.content,
   })
-  const regular=makeRetriever(index.embedEntries),cached=makeRetriever(index.embedCachedEntries)
-  return Object.freeze({
+  const regular=makeRetriever(index.embedReferenceEntries),cached=makeRetriever(index.embedCachedEntries)
+  const service=Object.freeze({
     apiVersion:1,
     status:()=>({configured,model}),
+    inspect({chunks,signal}={}) {
+      return run(signal, async signal=>{
+        const entries=referenceEntries(chunks),totalChunks=entries.length
+        if(!configured)return {readyChunks:0,totalChunks,degraded:['embedding_unconfigured']}
+        if(!totalChunks)return {readyChunks:0,totalChunks,degraded:[]}
+        try{
+          const readyChunks=await index.inspectReferenceEntries({entries,signal})
+          return {readyChunks,totalChunks,degraded:[]}
+        }catch{
+          signal?.throwIfAborted()
+          return {readyChunks:0,totalChunks,degraded:['embedding_failed']}
+        }
+      })
+    },
     search({query,chunks,limit=4,cacheOnly=false,signal}={}) {
       return run(signal, async signal=>{
         if(typeof query!=='string'||query.length>2048||!query.trim()||
@@ -59,13 +74,16 @@ export function createReferenceRetrieval({directory,embedding,embed,run}) {
         return {candidates,degraded:degraded.filter(code=>code!=='reranking_unconfigured')}
       })
     },
-    prepare({chunks,signal}={}) {
+    prepare({chunks,signal,onProgress}={}) {
       return run(signal, async signal=>{
         const entries=referenceEntries(chunks)
+        if(onProgress!==undefined&&typeof onProgress!=='function')
+          throw new DatabaseError('INVALID_PROGRESS', 'Reference prepare onProgress must be a function')
         if(!configured)return {indexedChunks:0,skippedChunks:0,degraded:['embedding_unconfigured']}
-        const {diagnostics,...counts}=await index.prepareEntries({entries,documents:chunkTexts(entries),signal})
+        const {diagnostics,...counts}=await index.prepareEntries({entries,documents:chunkTexts(entries),signal,onProgress})
         return {...counts,degraded:diagnostics.length?['embedding_failed']:[]}
       })
     },
   })
+  return {service,close:()=>cache?.close()}
 }

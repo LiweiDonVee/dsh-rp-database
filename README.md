@@ -8,17 +8,17 @@
 
 ## 安装
 
-0.3.5 需要 DSH `>=0.2.2-rc.1 <0.3.0-0`。从 [GitHub Release](https://github.com/LiweiDonVee/dsh-rp-database/releases/tag/v0.3.5) 下载 `dsh-rp-database-0.3.5.tgz`，完全退出 DSH 后按以下命令安装，再重启。
+0.3.7 需要 DSH `>=0.2.2-rc.1 <0.3.0-0`。下载 `dsh-rp-database-0.3.7.tgz`，完全退出 DSH，在安装包所在目录执行以下命令，再重启。[GitHub Release](https://github.com/LiweiDonVee/dsh-rp-database/releases/tag/v0.3.7)
 
 ```powershell
-dsh plugin --profile desktop add ./dsh-rp-database-0.3.5.tgz
+dsh plugin --profile desktop add ./dsh-rp-database-0.3.7.tgz
 ```
 
-Web 模式将 desktop 改为 web。安装 RP Studio 1.5.0 时从 **RP ▾ → 数据库** 打开；单独安装时点击会话顶部 **数据库**，也可从右侧新增页签进入 **故事数据库**。Windows 找不到 dsh 时可使用默认官方启动器：
+Web 模式将 `desktop` 改为 `web`。搭配 RP Studio 时，从 **RP ▾ → 数据库** 打开。单独安装时可点击会话顶部 **数据库**，也可从右侧新增页签进入 **故事数据库**。Windows 找不到 `dsh` 时可使用默认官方启动器。
 
 ```powershell
 $dshCli = Join-Path $env:LOCALAPPDATA 'Programs/DeepSeek Harness/resources/runtime/cli/bin/dsh.cmd'
-& $dshCli plugin --profile desktop add ./dsh-rp-database-0.3.5.tgz
+& $dshCli plugin --profile desktop add ./dsh-rp-database-0.3.7.tgz
 ```
 
 ## 使用
@@ -91,11 +91,14 @@ $dshCli = Join-Path $env:LOCALAPPDATA 'Programs/DeepSeek Harness/resources/runti
 
 ### 为参考材料配置语义搜索
 
-参考材料 0.2.0 使用 Database 0.3.5 已配置的 `embedding`。若已有向量模型配置，直接在故事里打开开关即可。首次设置时，在 DSH 插件管理中打开 `rp-database` 的配置，填写上面的 `baseURL`、`model`，以及服务要求的 `apiKey`。参考书目搜索只需 embedding。
+参考材料 0.4.1 使用 Database 0.3.7 的向量索引。已有 Database 向量配置可直接沿用。首次设置时，在 DSH 的 `rp-database` 插件配置中填写 `embedding.baseURL`、`embedding.model`，服务需要认证时再填 `embedding.apiKey`。本机或远端服务均可使用上面的 OpenAI-compatible 配置。参考材料只调用 embedding。
 
-在 **参考材料 → 书目库 → 导入书目** 把 TXT 或 Markdown 作为 **书籍正文** 导入。回到 **本故事**，选择含正文的书目并打开 **语义搜索**。可在 **检索片段** 输入场景来检查命中。面板会显示当前向量模型。[导入与搜索完整步骤](https://github.com/LiweiDonVee/dsh-rp-references/blob/v0.2.0/README.md#导入长文)
+1. 打开 **参考材料 → 导入材料 → 从文件导入**，预览并确认导入 TXT、Markdown 或 JSON。
+2. 在 **材料库** 打开一份材料，在 **向量索引** 区点击 **建立索引**。也可以在 **本故事** 点击已选的材料名称，从详情页为故事固定的版本建索引。要批量处理，在材料库展开 **向量索引**，点击 **为全库建立索引**，范围为未归档材料的当前可索引版本。
+3. 面板显示模型与片段进度，例如 **已缓存 · 24/24 个片段**。失败后点击 **重试建立索引** 或 **重试全库索引**。DSH 重开后会从磁盘读回已保存的进度。若只缓存了部分片段，可用 **续建索引** 或 **续建全库索引** 补齐。
+4. 在材料库选 **语义** 检查命中。在 **本故事** 开启 **回合语义检索** 后，GM 会在故事绑定的材料范围内查询。配合 RP 最后一步 0.4.9，写手会收到 GM 为本轮选出的片段。[参考材料 0.4.1 操作说明](https://github.com/LiweiDonVee/dsh-rp-references/blob/v0.4.1/README.md)
 
-书目搜索调用 Database 的 `referenceRetrieval` 服务，使用独立的片段向量缓存。首次启用会向所配置的服务提交选中书目里尚未缓存的片段，之后的检索会提交检索词。索引准备期间，写作可使用关键词结果。书目片段不会加入世界书候选。[Host 接口](docs/api-v2.md#参考片段检索)
+参考片段向量与世界书分别缓存。同一端点、模型和维度下，文本相同的片段可跨材料版本复用。更换端点或模型后，界面显示新配置的缓存覆盖率，缺失片段可重新构建。使用远程服务时，查看状态只读本机缓存，建索引发送缺失的正文或备注片段，语义查询在索引齐全时只发送检索词。索引缺片时，参考材料返回本机文字结果及原因。[Host 接口](docs/api-v2.md#参考片段检索)
 
 ## 工具与服务
 

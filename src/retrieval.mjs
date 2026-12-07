@@ -58,7 +58,7 @@ function unit(vector) {
 }
 const cosine = (a, b) => a.reduce((sum, value, index) => sum + value * b[index], 0);
 
-export function createRetriever({ embed, rerank, embedEntries, minCosineSimilarity = -Infinity } = {}) {
+export function createRetriever({ embed, rerank, embedEntries, minCosineSimilarity = -Infinity, embeddingDocument = retrievalDocument } = {}) {
   if (embed !== undefined && typeof embed !== 'function' || rerank !== undefined && typeof rerank !== 'function' || embedEntries!==undefined&&typeof embedEntries!=='function') throw new DatabaseError('INVALID_RETRIEVAL_CONFIG', 'Retrieval providers must be functions');
   return {
     async search({ entries, query, limit = 12, signal, entryBindings }) {
@@ -73,7 +73,7 @@ export function createRetriever({ embed, rerank, embedEntries, minCosineSimilari
       const queryTokens = tokens(queryText);
       const lexicalRanks = enabled.map((entry, index) => ({ id: entry.id, index, ...lexical(entry, queryText, queryTokens) })).filter(item => item.score > 0).sort((a, b) => b.score - a.score || a.index - b.index);
       const scores = new Map(lexicalRanks.map(item => [item.id, item]));
-      const documents = enabled.map(retrievalDocument);
+      const documents = enabled.map(embeddingDocument);
       if ((embed||embedEntries) && enabled.length) {
         try {
           const values = embedEntries
@@ -83,10 +83,11 @@ export function createRetriever({ embed, rerank, embedEntries, minCosineSimilari
           if (values === embeddingPending) {
             degraded.push('embedding_pending');
           } else {
-            const vectors = validateVectors(values, enabled.length + 1).map(unit);
+            const vectors = validateVectors(values, enabled.length + 1);
+            const queryVector = unit(vectors[0]);
             const semantic = [];
             enabled.forEach((entry, index) => {
-              const score = cosine(vectors[0], vectors[index + 1]);
+              const score = cosine(queryVector, unit(vectors[index + 1]));
               if (score > minCosineSimilarity) semantic.push({ id: entry.id, index, score });
             });
             semantic.sort((a, b) => b.score - a.score || a.index - b.index);
